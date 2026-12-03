@@ -26,7 +26,7 @@
       "id": "keys",
       "label": "The prod.keys from your own Switch (Lockpick_RCM), to decrypt your .xci and .nsp files.",
       "role": "key",
-      "shared": "switch.prod-keys"
+      "formats": [{ "type": "file", "extensions": ["keys"] }]
     },
     {
       "id": "dlss",
@@ -47,9 +47,7 @@
     "args": ["--prepare", "--base={input:base}", "--update={input:update}", "--keys={input:keys}"],
     "env": { "MP4_RECOMP_HOME": "{install}" },
     "label": "Building the game from your copy: unpacking it, translating the game code and compiling it (about 30 GB)",
-    "timeout": 14400,
-    "done": ["{install}/Metroid Prime 4 Beyond_data/setup.ok"],
-    "version": "RECOMPILER_ID"
+    "done": ["{install}/Metroid Prime 4 Beyond_data/setup.ok"]
   },
   "config": [
     {
