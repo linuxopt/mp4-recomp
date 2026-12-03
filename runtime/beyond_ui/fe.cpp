@@ -444,7 +444,7 @@ static void page_play() {
     ImGui::Dummy({1, S(8)});
     if (big_button("##play", "PLAY", {S(420), S(86)})) { if (ready) g_play = true; else go(PG_SETUP); }
     ImGui::Dummy({1, S(14)});
-    { UpStage st = update_state().stage; if (st == UP_AVAILABLE || st == UP_DOWNLOADING || st == UP_REBUILD || (st == UP_INSTALLED && update_state().restart)) { update_rows(true); ImGui::Dummy({1, S(10)}); } }
+    if (!P.launcher) { UpStage st = update_state().stage; if (st == UP_AVAILABLE || st == UP_DOWNLOADING || st == UP_REBUILD || (st == UP_INSTALLED && update_state().restart)) { update_rows(true); ImGui::Dummy({1, S(10)}); } }
     // three tiles
     float w = ImGui::GetContentRegionAvail().x, tw = (w - S(24)) / 3, th = S(108);
     std::string rn = get("renderer"); const char* rl = rn == "vulkan" ? "Vulkan output" : rn == "vulkan_native" ? "Native Vulkan" : "OpenGL";
@@ -483,11 +483,14 @@ static void page_play() {
     if (row_button("##ob", "Open backups folder", "OPEN")) { make_dirs(backups_dir()); open_in_explorer(backups_dir()); }
     if (row_button("##os", "Open saves folder", "OPEN")) { if (have) open_in_explorer(join(P.data, "save")); else flash("No saves yet."); }
 #ifdef _WIN32   // Linux: no Steam shortcut yet
+    if (!P.launcher) {   // RecompLauncher makes its own Steam shortcuts, and Steam's files are outside the game's folders
     section("STEAM");
     if (row_button("##steam", "Add Metroid Prime 4 Beyond to Steam as a non-Steam game", "ADD")) {
         std::string m; steam_add_shortcut(P.exe, P.exedir, m); flash(m); }
     help_text("Uses this game's icon. Steam is closed and started again if it's running.");
+    }
 #endif
+    if (!P.launcher) {   // RecompLauncher installs and switches the game's versions itself
     section("UPDATES");
     update_rows(false);
     { UpStage st = update_state().stage; if (st != UP_CHECKING && st != UP_DOWNLOADING && st != UP_AVAILABLE && row_button("##updc", "Check for a new version now", "CHECK")) update_check_async(); }
@@ -500,6 +503,7 @@ static void page_play() {
 #else
     help_text("Updates come from this project's GitHub releases page and replace the AppImage you started (the previous one is kept for Undo).");
 #endif
+    }
     section("PROBLEMS");
     if (row_button("##report", "Report a problem: pack the logs and open the bug report page", "REPORT")) report_problem();
 #ifdef _WIN32
@@ -1172,7 +1176,7 @@ extern "C" int fe_run(void* hwnd) {
     load_fonts(io); apply_style(1.0f);
     ImGui_ImplWin32_Init(g_hwnd); ImGui_ImplDX11_Init(g_dev, g_ctx);
     pads_init();
-    if (g_ini.get("check_updates", "1") != "0" && (!g_test || getenv("SWR_UPDATE_URL"))) update_check_async();
+    if (!P.launcher && g_ini.get("check_updates", "1") != "0" && (!g_test || getenv("SWR_UPDATE_URL"))) update_check_async();
     while (!g_quit && !g_play) {
         MSG msg; while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
         if (g_quit || g_play) break;
@@ -1359,7 +1363,7 @@ extern "C" int fe_run(void*) {
     ImGui_ImplOpenGL3_Init("#version 150");
     pads_init();
     update_startup();
-    if (g_ini.get("check_updates", "1") != "0" && (!g_test || getenv("SWR_UPDATE_URL"))) update_check_async();
+    if (!P.launcher && g_ini.get("check_updates", "1") != "0" && (!g_test || getenv("SWR_UPDATE_URL"))) update_check_async();
     double last = x_now();
     while (!g_quit && !g_play) {
         x_events();

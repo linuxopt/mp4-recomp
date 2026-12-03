@@ -25,6 +25,7 @@ struct IniFile {
 // ---------------------------------------------------------------- paths
 struct Paths {
     std::string exedir, exename, exe, ini, data, code, build, recompiler, setup_ok, appdata;
+    bool launcher = false;   // started by RecompLauncher (RECOMPLAUNCHER=1): nothing is written outside the game's folder and its data folder
     void init(const char* dir, const char* name);
 };
 extern Paths P;

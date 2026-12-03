@@ -69,6 +69,9 @@ void Paths::init(const char* dir, const char* name) {
     // the recompiler (Python scripts, patches, GCC): the AppImage passes its own copy, a build from source has it next to the game
     const char* r = getenv("SWR_RECOMPILER"); recompiler = r && *r ? r : join(exedir, "recompiler");
     setup_ok = join(data, "setup.ok");
+    // RecompLauncher: save backups go in its data folder for the game (RECOMPLAUNCHER_DATA), and ~/.local/share is not touched
+    const char* rl = getenv("RECOMPLAUNCHER"); launcher = rl && !strcmp(rl, "1");
+    if (launcher) { const char* d = getenv("RECOMPLAUNCHER_DATA"); appdata = d && *d ? d : exedir; return; }
     appdata = join(data_home(), "MetroidPrime4Recomp");
     // earlier builds used MetroidBeyondRecomp: moved once (the AppImage's AppRun moves the same folder before this runs)
     { std::string old = join(data_home(), "MetroidBeyondRecomp"); struct stat st;
