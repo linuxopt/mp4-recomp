@@ -378,10 +378,11 @@ def unpack_nup(a, out, name):
     todo = [(n, fi, os.path.join(stage, w, rel)) for n, p, w in jobs for rel, fi in n.tree(p)]
     total = sum(n.files[fi][2] for n, fi, _ in todo) or 1
     stored = sum(n.files[fi][4] for n, fi, _ in todo) or 1
+    shutil.rmtree(stage, ignore_errors=True)   # a cut-off unpack first, so the space it holds counts as free
     free = shutil.disk_usage(out).free
     if free < total + 2**30:
         raise Fail('Not enough free space on the drive of %s to unpack the .nup: %.1f GB free, about %.0f GB needed.' % (out, free / 2**30, (total + 2**30) / 2**30))
-    shutil.rmtree(stage, ignore_errors=True); os.makedirs(stage)
+    os.makedirs(stage)
     log('Unpacking %d files (%.2f GB) from the .nup into %s' % (len(todo), total / 2**30, stage))
     st = {'done': 0, 'last': 0.0}
 
