@@ -16,10 +16,11 @@
     },
     {
       "id": "update",
-      "label": "The game's 1.1.0 update (.nsp). Needed with a .xci or .nsp game; skip it for an extracted folder that already has the update.",
+      "label": "The game's 1.1.0 update (.nup, or .nsp with keys). Needed with a .xci or .nsp game, or a .nup without the update; skip it for a .nup or an extracted folder that already has the update.",
       "role": "update",
       "optional": true,
       "formats": [
+        { "type": "file", "extensions": ["nup"] },
         { "type": "file", "extensions": ["nsp"], "requires": ["keys"] }
       ]
     },
