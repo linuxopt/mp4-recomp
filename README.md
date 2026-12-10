@@ -53,8 +53,8 @@ Everything that changed is listed below.
   present). VA-API hardware decoding is used when available. Without any of these, videos stay black.
 - **Your game dump:** *Metroid Prime 4: Beyond* for Switch, program `010019A01E2F2000`, with the update whose main has build
   ID `8275FBE1EC5191C279F3A943AD8524F4BAB087A3` (the cartridge alone is build `E860CBED…` and is refused). Either:
-  - a **`.nup`** package ([NUP](https://github.com/a55uka/nup)), made from your own dump with the update in it: it is
-    unencrypted, so no keys are needed; or
+  - a **`.nup`** package ([NUP](https://github.com/a55uka/nup)), made from your own dump with the update in it (or the
+    update as a second `.nup`): it is unencrypted, so no keys are needed; or
   - the **files** from your Switch: the game as `.xci` (cartridge) or `.nsp` (eShop) and the update as `.nsp` (DBI or
     nxdumptool), plus your Switch's **`prod.keys`** (Lockpick_RCM) in `~/.switch/`, or where Ryujinx or yuzu keep it.
     Setup decrypts them with those keys and applies the update to the game; or
