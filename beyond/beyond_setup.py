@@ -10,7 +10,8 @@ Output protocol on stdout (one line each): '@@P <percent> <stage>|<detail>' prog
 Usage: beyond_setup.py --out DIR --name "Metroid Prime 4 Beyond" --base DIR|FILE [--update DIR|FILE] [--keys prod.keys]
 
 The game and the update can also be the player's .xci / .nsp files: the game EXE unpacks them first (--nx-extract,
-runtime/nxextract.c) with the player's own prod.keys, into <name>_files next to it.
+runtime/nxextract.c) with the player's own prod.keys, into <name>_files next to it. Or a .nup package (unencrypted, no
+keys): unpacked here into <name>_files, with the update it holds.
 
 On Linux (linux/setup_game.sh) the same steps give Metroid Prime 4 Beyond_code.so, compiled with the system's gcc and with
 linux/lx_compat.h force-included, so the patched (Windows) sources compile unchanged.
@@ -105,6 +106,8 @@ def unpack_files(a, out, name):
     base_file, upd_file = os.path.isfile(a.base), bool(a.update) and os.path.isfile(a.update)
     if not base_file and not upd_file:
         return None
+    if (base_file and is_nup(a.base)) or (upd_file and is_nup(a.update)):
+        return unpack_nup(a, out, name)   # unencrypted: no keys
     if upd_file and not base_file:
         raise Fail('An update file (.nsp) is a patch over the game: choose the game as a file (.xci or .nsp) too.')
     keys = find_keys(a.keys)
@@ -149,6 +152,250 @@ def unpack_files(a, out, name):
             log(ln)
     if pr.wait() != 0 or err:
         raise Fail(err or 'Unpacking %s failed (exit code %d).' % (src, pr.returncode))
+    with open(marker, 'w') as f:
+        f.write(stamp)
+    return stage
+
+
+# ------------------------------------------------------------------ .nup packages
+# A .nup (https://github.com/a55uka/nup, SPEC.md, format 1) holds the base game, its updates and DLC as unencrypted ExeFS
+# and RomFS trees in one file, each file stored raw or as one zstd frame. No keys are involved. Setup unpacks the game's
+# package and its newest update into <name>_files, as it does an .xci / .nsp, and they then count as the game and update
+# folders (the update's RomFS layered over the game's, its ExeFS used).
+NUP_MAGIC = b'NUP\x01'
+NUP_NONE = 0xFFFFFFFF
+_zstd_lib = None
+
+
+def is_nup(path):
+    try:
+        with open(path, 'rb') as f:
+            return f.read(4) == NUP_MAGIC
+    except OSError:
+        return False
+
+
+def zstd_lib():
+    """libzstd through ctypes: the DLL bundled with the GCC on Windows, the system's libzstd.so.1 on Linux"""
+    global _zstd_lib
+    if _zstd_lib is None:
+        import ctypes, ctypes.util
+        names = ([os.path.join(HERE, 'gcc', 'Library', 'bin', 'libzstd.dll'), 'libzstd.dll'] if WIN else
+                 ['libzstd.so.1', 'libzstd.so', ctypes.util.find_library('zstd')])
+        _zstd_lib = False
+        for n in names:
+            try:
+                lib = ctypes.CDLL(n) if n else None
+            except OSError:
+                continue
+            if lib:
+                class Buf(ctypes.Structure):   # ZSTD_inBuffer / ZSTD_outBuffer
+                    _fields_ = [('ptr', ctypes.c_void_p), ('size', ctypes.c_size_t), ('pos', ctypes.c_size_t)]
+                lib.Buf, lib.out = Buf, ctypes.create_string_buffer(1 << 22)
+                lib.ZSTD_createDStream.restype = ctypes.c_void_p
+                lib.ZSTD_freeDStream.argtypes = [ctypes.c_void_p]
+                lib.ZSTD_decompressStream.restype = ctypes.c_size_t
+                lib.ZSTD_decompressStream.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+                lib.ZSTD_isError.restype = ctypes.c_uint
+                lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+                lib.ZSTD_getErrorName.restype = ctypes.c_char_p
+                lib.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]
+                _zstd_lib = lib
+                break
+    if not _zstd_lib:
+        raise Fail('This .nup is compressed (zstd), and libzstd was not found%s.' % ('' if WIN else ': install zstd (libzstd1 / libzstd) with your package manager'))
+    return _zstd_lib
+
+
+class Nup:
+    """the table of contents of a .nup, checked as the format asks (superblock, TOC SHA-256, bounds) before any of it is used"""
+
+    def __init__(self, path):
+        self.path = path
+        self.f = open(path, 'rb')
+        size = os.fstat(self.f.fileno()).st_size
+        sb = self.f.read(0x80)
+        if len(sb) < 0x80 or sb[:4] != NUP_MAGIC:
+            raise Fail('%s is not a .nup package this setup can read.' % path)
+        hsize, _, toc_off, toc_size = struct.unpack_from('<HHQQ', sb, 4)
+        blob_off, fsize, npk, flags = struct.unpack_from('<QQII', sb, 0x38)
+        damaged = 'The .nup is damaged or incomplete (%%s): %s. Make it again, or copy it again.' % path
+        if hsize < 0x80 or toc_off != hsize or blob_off % 16 or blob_off < toc_off + toc_size or npk < 1 or flags:
+            raise Fail(damaged % 'its header')
+        if fsize != size:
+            raise Fail(damaged % ('%d of %d bytes' % (size, fsize)))
+        self.f.seek(toc_off)
+        toc = self.f.read(toc_size)
+        if len(toc) != toc_size or hashlib.sha256(toc).digest() != sb[0x18:0x38] or toc[:4] != b'TOC\x01':
+            raise Fail(damaged % 'its table of contents')
+        tnpk, ndir, nfile, sp_off, sp_size = struct.unpack_from('<IQQQQ', toc, 4)
+        d0 = 0x30 + 0x40 * npk; f0 = d0 + 0x18 * ndir; c0 = f0 + 0x50 * nfile
+        if tnpk != npk or c0 > toc_size or sp_off + sp_size > toc_size:
+            raise Fail(damaged % 'its table of contents')
+        self.pool = toc[sp_off:sp_off + sp_size]
+        self.packages = [struct.unpack_from('<QIIIIBB', toc, 0x30 + 0x40 * i) for i in range(npk)]   # title, root, exefs, romfs, version, kind, flags
+        self.dirs = [struct.unpack_from('<IIII', toc, d0 + 0x18 * i) for i in range(ndir)]           # name, name length, first child, count
+        self.files = []                                                                             # name, name length, size, offset, stored, sha256, codec
+        for i in range(nfile):
+            no, nl, sz, eo, es = struct.unpack_from('<IIQQQ', toc, f0 + 0x50 * i)
+            codec = toc[f0 + 0x50 * i + 0x40]
+            if codec not in (0, 1) or (sz and (eo < blob_off or eo + es > size)) or (codec == 0 and es != sz):
+                raise Fail(damaged % 'a file record')
+            self.files.append((no, nl, sz, eo, es, toc[f0 + 0x50 * i + 0x20:f0 + 0x50 * i + 0x40], codec))
+        nchild = sum(d[3] for d in self.dirs)
+        if c0 + 4 * nchild > toc_size or any(d[2] + d[3] > nchild for d in self.dirs) \
+                or any(p[5] >= 5 or p[1] >= ndir or (p[2] != NUP_NONE and p[2] >= ndir) or (p[3] != NUP_NONE and p[3] >= ndir) for p in self.packages):
+            raise Fail(damaged % 'its table of contents')
+        self.children = struct.unpack_from('<%dI' % nchild, toc, c0)
+
+    def name(self, off, n):
+        s = self.pool[off:off + n].decode('utf-8', 'replace')
+        # names are labels, never paths (SPEC 6.1)
+        if not s or s in ('.', '..') or any(c in s for c in '/\\:\0'):
+            raise Fail('The .nup has a file name setup does not accept (%r): %s' % (s, self.path))
+        return s
+
+    def walk(self, d, rel='', seen=None):
+        """(path inside the folder, file index) of every file below directory d"""
+        seen = set() if seen is None else seen
+        if d in seen:
+            raise Fail('The .nup is damaged (a folder inside itself): %s' % self.path)
+        seen.add(d)
+        _, _, first, count = self.dirs[d]
+        for node in self.children[first:first + count]:
+            if node < len(self.dirs):
+                yield from self.walk(node, os.path.join(rel, self.name(*self.dirs[node][:2])), seen)
+            elif node - len(self.dirs) < len(self.files):
+                fi = node - len(self.dirs)
+                yield os.path.join(rel, self.name(*self.files[fi][:2])), fi
+            else:
+                raise Fail('The .nup is damaged (its table of contents): %s' % self.path)
+
+    def tree(self, pkg):
+        """(exefs/ or romfs/ path, file index) of a package's files, through its record's exefs and romfs folders"""
+        _, _, ex, rf, _, _, _ = self.packages[pkg]
+        return [(os.path.join(top, rel), fi) for top, d in (('exefs', ex), ('romfs', rf)) if d != NUP_NONE for rel, fi in self.walk(d)]
+
+    def game(self):
+        """the base game's package (Metroid Prime 4 Beyond's, or a plain reason why not)"""
+        bases = [i for i, p in enumerate(self.packages) if p[5] == 0]
+        if not bases:
+            raise Fail('This .nup holds no base game, only an update or DLC: %s. Choose the .nup made from your game (it can hold the update too).' % self.path)
+        if self.packages[bases[0]][0] != TITLE_ID:
+            raise Fail('This .nup holds the game %016X, not Metroid Prime 4 Beyond (010019A01E2F2000): %s' % (self.packages[bases[0]][0], self.path))
+        return bases[0]
+
+    def newest_update(self):
+        ups = [i for i, p in enumerate(self.packages) if p[5] == 1 and p[0] in (TITLE_ID, TITLE_ID | 0x800)]
+        return max(ups, key=lambda i: self.packages[i][4]) if ups else None
+
+    def extract(self, fi, dst, progress):
+        """one file, decompressed, its SHA-256 checked"""
+        _, _, sz, eo, es, sha, codec = self.files[fi]
+        h = hashlib.sha256(); n = 0
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, 'wb') as o:
+            self.f.seek(eo)
+            if codec == 0:
+                left = es
+                while left:
+                    blk = self.f.read(min(left, 1 << 22))
+                    if not blk:
+                        break
+                    left -= len(blk); h.update(blk); o.write(blk); n += len(blk); progress(len(blk))
+            else:
+                import ctypes
+                z = zstd_lib()
+                Buf, out = z.Buf, z.out
+                ds = z.ZSTD_createDStream(); left = es; r = 1
+                try:
+                    while left:
+                        blk = self.f.read(min(left, 1 << 22))
+                        if not blk:
+                            break
+                        left -= len(blk)
+                        src = ctypes.create_string_buffer(blk, len(blk))
+                        ib = Buf(ctypes.addressof(src), len(blk), 0)
+                        while True:
+                            ob = Buf(ctypes.addressof(out), len(out), 0)
+                            r = z.ZSTD_decompressStream(ds, ctypes.byref(ob), ctypes.byref(ib))
+                            if z.ZSTD_isError(r):
+                                raise Fail('The .nup is damaged (%s in %s): %s' % (z.ZSTD_getErrorName(r).decode(), dst, self.path))
+                            piece = ctypes.string_at(out, ob.pos)
+                            h.update(piece); o.write(piece); n += len(piece)
+                            if ib.pos >= ib.size and ob.pos < ob.size:
+                                break
+                        progress(len(blk))
+                finally:
+                    z.ZSTD_freeDStream(ds)
+                if r != 0:
+                    n = -1   # the frame did not end
+        if n != sz or h.digest() != sha:
+            raise Fail('The .nup is damaged: %s does not match its checksum. Make the .nup again: %s' % (os.path.basename(dst), self.path))
+
+
+def unpack_nup(a, out, name):
+    """the game and/or update chosen as .nup packages: the game's package unpacked into <name>_files/base, the newest update
+    (the one in the game's .nup, or in --update's .nup) into <name>_files/update. Without --update the game's .nup is the only
+    file read, so a launcher that leaves --update out for a .nup that holds it gets the update too. DLC packages are not
+    used: Metroid Prime 4 Beyond has none. Sets a.base / a.update to those folders and returns <name>_files"""
+    base_nup = os.path.isfile(a.base) and is_nup(a.base)
+    upd_file = bool(a.update) and os.path.isfile(a.update)
+    upd_nup = upd_file and is_nup(a.update)
+    if not base_nup and os.path.isfile(a.base):
+        raise Fail('The update is a .nup, but the game is a .xci or .nsp: choose the game as a .nup too (one .nup can hold both).')
+    if base_nup and upd_file and not upd_nup:
+        raise Fail('An update .nsp is a patch over a .xci or .nsp game, so it can\'t be applied to a .nup. Make the .nup with the update in '
+                   'it (one .nup can hold both), or choose the update as a .nup or as an extracted folder.')
+    jobs = []   # (Nup, package, folder)
+    if base_nup:
+        nb = Nup(a.base)
+        jobs.append((nb, nb.game(), 'base'))
+        u = nb.newest_update() if not a.update else None
+        if u is not None:
+            jobs.append((nb, u, 'update'))
+        extra = sum(1 for p in nb.packages if p[5] == 2)
+        if extra:
+            log('Game files: the .nup also holds %d DLC package(s); Metroid Prime 4 Beyond has no DLC, so they are not used' % extra)
+    if upd_nup:
+        nu = Nup(a.update)
+        u = nu.newest_update()
+        if u is None:
+            raise Fail('This .nup holds no update of Metroid Prime 4 Beyond: %s' % a.update)
+        jobs.append((nu, u, 'update'))
+    stage = os.path.join(out, name + '_files')
+    new_base = os.path.join(stage, 'base') if base_nup else a.base
+    new_upd = os.path.join(stage, 'update') if any(w == 'update' for _, _, w in jobs) else a.update
+    stamp = json.dumps({'reader': 'nup1', 'jobs': [[n.path, os.path.getsize(n.path), int(os.path.getmtime(n.path)), p, w] for n, p, w in jobs]})
+    marker = os.path.join(stage, '.unpacked')
+    for n, p, w in jobs:
+        t, _, _, _, ver, _, _ = n.packages[p]
+        log('Game files: %s from %s (%s %016X, version %d; a .nup, so no keys are needed)' % (w, n.path, 'game' if w == 'base' else 'update', t, ver))
+    a.base, a.update = new_base, new_upd
+    if os.path.isfile(marker) and open(marker).read() == stamp:
+        log('Game files: already unpacked from the .nup')
+        return stage
+    todo = [(n, fi, os.path.join(stage, w, rel)) for n, p, w in jobs for rel, fi in n.tree(p)]
+    total = sum(n.files[fi][2] for n, fi, _ in todo) or 1
+    stored = sum(n.files[fi][4] for n, fi, _ in todo) or 1
+    shutil.rmtree(stage, ignore_errors=True)   # a cut-off unpack first, so the space it holds counts as free
+    free = shutil.disk_usage(out).free
+    if free < total + 2**30:
+        raise Fail('Not enough free space on the drive of %s to unpack the .nup: %.1f GB free, about %.0f GB needed.' % (out, free / 2**30, (total + 2**30) / 2**30))
+    os.makedirs(stage)
+    log('Unpacking %d files (%.2f GB) from the .nup into %s' % (len(todo), total / 2**30, stage))
+    st = {'done': 0, 'last': 0.0}
+
+    def progress(nbytes):
+        st['done'] += nbytes
+        now = time.time()
+        if now - st['last'] > 0.25:
+            st['last'] = now
+            P(0.5 + 11.5 * st['done'] / stored, 'Unpacking the game file', '%.1f of %.1f GB' % (st['done'] / 2**30, stored / 2**30))
+    for n, fi, dst in todo:
+        n.extract(fi, dst, progress)
+    for n, _, _ in jobs:
+        n.f.close()
     with open(marker, 'w') as f:
         f.write(stamp)
     return stage
@@ -434,7 +681,7 @@ def main():
     try:
         P(0.5, 'Checking game files', 'ExeFS')
         unpacked = unpack_files(a, out, name)
-        if unpacked:
+        if unpacked and os.path.isfile(a.base):   # an .xci / .nsp (a .nup has set the folders itself)
             a.base, a.update = unpacked, ''
         if not os.path.isdir(a.base):
             raise Fail('The game folder does not exist: %s' % a.base)
@@ -443,6 +690,8 @@ def main():
         exefs = pick_exefs(a.base, a.update)
         base_romfs = romfs_in(a.base)
         upd_romfs = romfs_in(a.update) if a.update else None
+        if not upd_romfs and unpacked and a.update == os.path.join(unpacked, 'update') and os.path.isdir(os.path.join(a.update, 'romfs')):
+            upd_romfs = os.path.join(a.update, 'romfs')   # a .nup's update: its RomFS may hold only the files it changes
         if upd_romfs and base_romfs and os.path.samefile(upd_romfs, base_romfs):
             upd_romfs = None
         if not base_romfs and not upd_romfs:

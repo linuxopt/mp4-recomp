@@ -277,19 +277,20 @@ static void setup_screen(ImVec2 a, ImVec2 b) {
             }
         }
         section("YOUR GAME FILES");
-        // each one a .xci / .nsp file (unpacked with your prod.keys by setup) or an extracted folder
+        // each one a .nup package (unencrypted), a .xci / .nsp file (unpacked with your prod.keys by setup) or an extracted folder
         auto shown = [](const std::string& v, bool file, const char* none) { if (v.empty() || file_exists(v) != file) return std::string(none);
             return v.size() > 48 ? "..." + v.substr(v.size() - 45) : v; };
 #ifdef _WIN32
-        const wchar_t* spec = L"*.xci;*.nsp";
+        const wchar_t* spec = L"*.nup;*.xci;*.nsp";
 #else
-        const wchar_t* spec = L"*.xci *.nsp *.XCI *.NSP";
+        const wchar_t* spec = L"*.nup *.xci *.nsp *.NUP *.XCI *.NSP";
 #endif
-        if (row_button("##basef", "Game file (.xci or .nsp)", shown(g_base, true, "CHOOSE").c_str())) {
+        if (row_button("##basef", "Game file (.nup, .xci or .nsp)", shown(g_base, true, "CHOOSE").c_str())) {
             std::string p = pick_file(g_hwnd, "Choose your Metroid Prime 4 Beyond game file", L"Switch game", spec); if (!p.empty()) { g_base = p; set("setup_base", p); } }
         if (row_button("##base", "...or an extracted game folder (exefs and romfs)", shown(g_base, false, "CHOOSE").c_str())) {
             std::string p = pick_folder(g_hwnd, "Choose your extracted Metroid Prime 4 Beyond folder"); if (!p.empty()) { g_base = p; set("setup_base", p); } }
-        help_text("Dump the game from your own Switch: the cartridge as .xci or the eShop version as .nsp (DBI, nxdumptool). Files are decrypted with the keys "
+        help_text("A .nup package (made with the NUP tool from your own dump) is unencrypted and needs no keys, and it can hold the update too. "
+                  "Or dump the game from your own Switch: the cartridge as .xci or the eShop version as .nsp (DBI, nxdumptool). Files are decrypted with the keys "
                   "of your own Switch (prod.keys from Lockpick_RCM, in " KEYS_DIR " or where Ryujinx or yuzu keep them). Or extract the game with its update "
                   "applied and choose the folder: it can hold exefs and romfs folders, or the files directly (main, main.npdm, Worlds, UI, Kernel.pak ...).");
         if (row_button("##updf", "Update file (.nsp)", shown(g_update, true, "OPTIONAL").c_str())) {
@@ -1102,7 +1103,7 @@ extern "C" int fe_prepare_cli(int argc, char** argv, const char* exedir, const c
         }
     }
     if (check_installed().data_ok) { j.base = P.data; j.update.clear(); j.keys.clear(); printf("progress 0 Rebuilding from the installed game files\n"); }
-    else if (j.base.empty()) { printf("Setup needs your game: --prepare --base <your .xci / .nsp or extracted folder> [--update <the update .nsp>] [--keys <prod.keys>]\n"); return 3; }
+    else if (j.base.empty()) { printf("Setup needs your game: --prepare --base <your .nup, .xci / .nsp or extracted folder> [--update <the update .nsp>] [--keys <prod.keys>]\n"); return 3; }
 #ifndef _WIN32
     signal(SIGTERM, prep_signal); signal(SIGINT, prep_signal); signal(SIGHUP, prep_signal);
 #endif
