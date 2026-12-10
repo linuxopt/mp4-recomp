@@ -6,9 +6,10 @@
   "inputs": [
     {
       "id": "base",
-      "label": "Your Metroid Prime 4: Beyond for Switch (010019A01E2F2000): the game as .xci (cartridge) or .nsp (eShop), or a folder with its ExeFS and RomFS extracted with the 1.1.0 update applied.",
+      "label": "Your game (.nup, or .xci/.nsp with keys): Metroid Prime 4: Beyond for Switch (010019A01E2F2000) as a .nup (it can hold the 1.1.0 update too), as .xci (cartridge) or .nsp (eShop), or a folder with its ExeFS and RomFS extracted with the 1.1.0 update applied.",
       "role": "game",
       "formats": [
+        { "type": "file", "extensions": ["nup"] },
         { "type": "file", "extensions": ["xci", "nsp"], "requires": ["keys"] },
         { "type": "folder" }
       ]
