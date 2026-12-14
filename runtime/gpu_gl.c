@@ -21,6 +21,13 @@ int gl_frontend_available;
 static int g_gl_ready;
 #include "glq.h"
 
+/* the program this file last bound: code that borrows the program slot (astc_gl.inc's decoder) puts it back from here.
+   Asking GL instead (GL_CURRENT_PROGRAM) waits for the GL thread to finish everything queued */
+static GLuint g_prog_shadow;
+static void gl_use_program_shadowed(GLuint p){ g_prog_shadow=p; p_glUseProgram(p); }
+#undef glUseProgram
+#define glUseProgram gl_use_program_shadowed
+
 /* GL calls in this file go through glq when it's on */
 #define backend_gl_proc glq_proc
 #define backend_gl_swap glq_swap
@@ -122,6 +129,7 @@ static char* dlg_vs_xfb(char* src){
 
 /* ============================================================ formats */
 typedef struct { GLenum ifmt, fmt, type; u8 bpp, bw, bh, compressed, depth, is_int, astc, dec; } GlFmt;
+static const u8 ASTC_BWH[14][2]={{4,4},{5,4},{5,5},{6,5},{6,6},{8,5},{8,6},{8,8},{10,5},{10,6},{10,8},{10,10},{12,10},{12,12}};
 /* GLES: anything the hw can't sample gets decoded on the CPU */
 int g_gles; static int g_has_astc, g_has_s3tc, g_has_rgtc, g_has_bptc, g_has_dp;
 extern int swr_bc_decode(int kind, const u8* src, u32 w, u32 h, u32* out);
@@ -129,6 +137,8 @@ extern int swr_bc_decode(int kind, const u8* src, u32 w, u32 h, u32* out);
 static GlFmt F(GLenum i, GLenum f, GLenum t, int bpp){ GlFmt r={i,f,t,(u8)bpp,1,1,0,0,0,0,0}; r.is_int=(f==GL_RGBA_INTEGER||f==GL_RG_INTEGER||f==GL_RED_INTEGER); return r; }
 
 static GlFmt FC(GLenum i, int bpp){ GlFmt r={i,0,0,(u8)bpp,4,4,1,0,0,0,0}; return r; }
+static GlFmt FC8(GLenum i, int bpp){ static int geo8=-1; if(geo8<0) geo8=getenv("SWR_BPTC_GEO8")!=NULL;   /* build 17 REVERTS build 12: BC6H/BC7 (BPTC) blocks are 4x4 pixels at 16 bytes, the geometry FC always had. Build 12's 'BPTC blocks are 8x4' was false and this one line started the entire veil hunt: every level of the family was sized and copied at HALF its real bytes, so the driver rejected every level above 4x4 with 0x501 - and the only levels it 'accepted' were the cube's 4x4/2x2/1x1 tails, where both computations agree on exactly one 16B block, the precise accept/reject pattern the diag logged (L0-L4 rejected, L5-L7 accepted, on every face, in three separate sessions). The CPU decode was fed the same half-sized level (top of the image sane, the rest heap noise past the copy - see the archived bptcdiag_*_bptc.ppm), and 'the driver rejects BPTC uploads' was an artifact of this geometry, never the driver: builds 7-11 had FC's 4x4 and no 0x501 ever. SWR_BPTC_GEO8=1 restores the wrong math for experiments */
+  if(geo8){ GlFmt r={i,0,0,(u8)bpp,8,4,1,0,0,0,0}; return r; } return FC(i,bpp); }
 
 static GlFmt FASTC(int bw, int bh){ GlFmt r={GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,16,(u8)bw,(u8)bh,1,0,0,1,0}; return r; }
 
@@ -162,9 +172,9 @@ static GlFmt tic_format(u32 w0, int srgb){
     case 0x26: r= FC(srgb? 0x8C4F : 0x83F3,16); break;
     case 0x27: r= FC(sn? 0x8DBC : 0x8DBB,8); break;
     case 0x28: r= FC(sn? 0x8DBE : 0x8DBD,16); break;
-    case 0x17: r= FC(srgb? 0x8E8D : 0x8E8C,16); break;
-    case 0x10: r= FC(0x8E8E,16); break;
-    case 0x11: r= FC(0x8E8F,16); break;
+    case 0x17: r= FC8(srgb? 0x8E8D : 0x8E8C,16); break;   /* build 12: 8x4 blocks */
+    case 0x10: r= FC8(0x8E8E,16); break;   /* build 12: 8x4 blocks */
+    case 0x11: r= FC8(0x8E8F,16); break;   /* build 12: 8x4 blocks; the atmosphere cube's format */
     case 0x40: r=FASTC(4,4); break; case 0x50: r=FASTC(5,4); break; case 0x41: r=FASTC(5,5); break; case 0x51: r=FASTC(6,5); break;
     case 0x42: r=FASTC(6,6); break; case 0x55: r=FASTC(8,5); break; case 0x52: r=FASTC(8,6); break; case 0x44: r=FASTC(8,8); break;
     case 0x56: r=FASTC(10,5); break; case 0x57: r=FASTC(10,6); break; case 0x53: r=FASTC(10,8); break; case 0x45: r=FASTC(10,10); break;
@@ -186,12 +196,10 @@ static GlFmt tic_format(u32 w0, int srgb){
     /* GLES has no REV 16-bit packed formats, expand to RGBA8 */
     if(f==0x12||f==0x13||f==0x14||f==0x15){ r.dec= f==0x12? 10 : f==0x15? 12 : 11; r.ifmt=GL_RGBA8; r.fmt=GL_RGBA; r.type=GL_UNSIGNED_BYTE; }
     /* native ASTC on Mali/Adreno, upload compressed with all mips */
-    if(r.astc && g_has_astc){ static const u8 bwh[14][2]={{4,4},{5,4},{5,5},{6,5},{6,6},{8,5},{8,6},{8,8},{10,5},{10,6},{10,8},{10,10},{12,10},{12,12}};
-      for(int k=0;k<14;k++) if(bwh[k][0]==r.bw && bwh[k][1]==r.bh){ r.ifmt=(srgb? 0x93D0 : 0x93B0)+k; r.astc=0; break; } }
+    if(r.astc && g_has_astc){       for(int k=0;k<14;k++) if(ASTC_BWH[k][0]==r.bw && ASTC_BWH[k][1]==r.bh){ r.ifmt=(srgb? 0x93D0 : 0x93B0)+k; r.astc=0; break; } }
   }
   /* desktop with hw ASTC (Intel Gen9-11 etc): upload compressed too */
-  if(!g_gles && r.astc && g_has_astc && !getenv("SWR_ASTC_CPU")){ static const u8 bwh[14][2]={{4,4},{5,4},{5,5},{6,5},{6,6},{8,5},{8,6},{8,8},{10,5},{10,6},{10,8},{10,10},{12,10},{12,12}};
-    for(int k=0;k<14;k++) if(bwh[k][0]==r.bw && bwh[k][1]==r.bh){ r.ifmt=(srgb? 0x93D0 : 0x93B0)+k; r.astc=0; break; } }
+  if(!g_gles && r.astc && g_has_astc && !getenv("SWR_ASTC_CPU")){     for(int k=0;k<14;k++) if(ASTC_BWH[k][0]==r.bw && ASTC_BWH[k][1]==r.bh){ r.ifmt=(srgb? 0x93D0 : 0x93B0)+k; r.astc=0; break; } }
   r.is_int= (r.fmt==GL_RGBA_INTEGER||r.fmt==GL_RG_INTEGER||r.fmt==GL_RED_INTEGER);
   return r; }
 /* SNORM color targets aren't required to be renderable in GL. If the driver gets them wrong (see
@@ -256,7 +264,7 @@ static GlFmt rt_format(u32 f){
 typedef struct Tex {
   u64 gva; u32 w, h, d, levels, target; u32 fkey; GlFmt f;
   u32 bl, bh, bd, pitch; u64 size;
-  GLuint id; u64 hash; int is_rt, gpu_written; u32 frame_checked, last_used; GLint swz[4]; u64 tr_last; u32 stable, next_check; u64 video_gen; GLuint view; GLenum view_target; GLint vswz[4]; u32 wgen, crop_gen, nup, agen, apend; int abase; u64 wtick; GLuint sview, sview_src, iview, iview_src; GLenum iview_fmt; GLuint rb_pbo; GLsync rb_fence; u32 rb_w, rb_h, rb_frame, rb_streak; const u8* rb_ptr; struct Tex* crop; struct Tex* lay; struct Tex* vol; int skipclr, zero3d; u64 alias; u64 shash; u32 tfull, dgen; u64* slh; u64 slb; u32 nsl, slz, slcur, sl_lbh, sl_lbd, sl_rowb, sl_th;
+  GLuint id; u64 hash; int is_rt, gpu_written; u32 frame_checked, last_used; GLint swz[4]; u64 tr_last; u32 stable, next_check; u64 video_gen; GLuint view; GLenum view_target; GLint vswz[4]; u32 wgen, crop_gen, nup, agen, apend; int abase; u64 wtick; GLuint sview, sview_src, iview, iview_src; GLenum iview_fmt; GLuint rb_pbo; GLsync rb_fence; u32 rb_w, rb_h, rb_frame, rb_streak; const u8* rb_ptr; struct Tex* crop; struct Tex* lay; struct Tex* vol; int skipclr, zero3d; u64 alias; u64 shash; u32 tfull, dgen; u64* slh; u64 slb; u32 nsl, slz, slcur, sl_lbh, sl_lbd, sl_rowb, sl_th; u32 dyn_refreshes; u8 atmo; u32 prov_stable; u8 prov;
   GLuint pre; u32 pre_wgen, pre_w, pre_h; int pre_lv;   /* box-averaged copy for downsampling reads at a high resolution scale */
   struct Tex* next;
   u32 lsig[16];   /* layered_from_rts: each level's source signature at its last copy */
@@ -436,6 +444,17 @@ static u32 ur2_alloc(u32 n){
 #define BP_MIN (16ull<<20)
 static struct { GLuint b; u8* p; u64 cap, last; GLsync f; } g_bp[2]; static int g_bp_on, g_bp_next;
 static void bp_free(int k){ if(g_bp[k].f){ p_u2ds(g_bp[k].f); g_bp[k].f=0; } if(g_bp[k].b) glDeleteBuffers(1,&g_bp[k].b); g_bp[k].b=0; g_bp[k].p=NULL; g_bp[k].cap=0; }
+/* GL_NV_texture_compression_vtc (NVIDIA): an S3TC texture with depth is stored as 4x4x4 blocks, each the four slices'
+   4x4 blocks one after another (x, then y, then groups of four slices), not slice after slice as the Switch and Mesa
+   have it. Uploaded as they are, Prime 4's lighting volumes (1408x256x1008 BC1) were scrambled across every four
+   slices: the arm cannon and whatever the volumes light black, rainbow noise where the scene read them. So on such a
+   driver the blocks are put in that order first. SWR_NO_VTC=1: off */
+static int g_vtc;
+static int vtc_fmt(GLenum f){ return (f>=0x83F0 && f<=0x83F3) || (f>=0x8C4C && f<=0x8C4F); }   /* S3TC DXT1-5, sRGB too */
+static void vtc_order(const u8* in, u8* out, u32 tw, u32 th, u32 d, u32 bpb){   /* tw x th blocks a slice, bpb bytes a block */
+  size_t slice=(size_t)tw*th*bpb, o=0;
+  for(u32 z0=0;z0<d;z0+=4){ u32 nz= d-z0<4? d-z0 : 4;
+    for(u32 y=0;y<th;y++) for(u32 x=0;x<tw;x++) for(u32 k=0;k<nz;k++){ memcpy(out+o,in+(size_t)(z0+k)*slice+((size_t)y*tw+x)*bpb,bpb); o+=bpb; } } }
 static u8* bp_get(u64 n, int* slot){
   if(!g_bp_on){ g_bp_on=-1; if(g_gles || getenv("SWR_NO_BIG_PBO")) return NULL;
     if(!u2_procs()) return NULL;
@@ -458,6 +477,7 @@ static void gr_rows(void* c, u32 a, u32 b){ GrJob* j=c; u64 o=(u64)a<<20, e=(u64
   while(o<e){ u64 g=j->gva+o, n=0x1000-(g&0xFFF); if(n>e-o) n=e-o; u64 cpu=gmmu_translate(g); if(cpu) memcpy(j->dst+o,GP(cpu),n); else memset(j->dst+o,0,n); o+=n; } }
 static void gmem_read_par(u64 gva, u8* dst, u64 size){ if(g_cs_any) cs_mem_need(gva,size); GrJob j={dst,gva,size}; pf_run(gr_rows,&j,(u32)((size+(1u<<20)-1)>>20),8); }
 static inline void lin_rel(u8* lin, int bps){ if(bps<0) upload_release(&upload_linear,lin); }
+#include "astc_gl.inc"
 static u64 g_upl_t0;
 static u64 st_tchk_ns, st_tupl_ns, st_tb_lookup, st_tb_samp, st_tb_rest, st_tb_bind, st_tb_crop, st_tb_lay, st_tb_vol, st_tb_pre;   /* texture time split: change-check hashing, uploads */
 /* any nonzero byte, 64 at a time. A 3D texture's memory is checked for data before it is uploaded (an empty one isn't
@@ -468,6 +488,7 @@ static int mem_nonzero(const u8* p, u64 n){ u64 i=0;
   for(;i<n;i++) if(p[i]) return 1;
   return 0; }
 static u64 st_zero3d_skip, st_zero3d_bytes;
+static int tex_atmo(const Tex* t){ return t->atmo; }   /* build 10: the flag tex_create sets (covers CPU, compute and driver decode modes) */
 static void tex_upload_(Tex* t);
 static void tex_upload(Tex* t){ u64 t0=plat_ns(); tex_upload_(t); st_tupl_ns+=plat_ns()-t0; }
 static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t->size; u64 upload_start=plat_ns(), upload_read_ns=0, upload_unpack_ns=0, upload_decode_ns=0, upload_driver_ns=0, upload_stage;
@@ -475,7 +496,7 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
   t->agen++; aj_forget(t); int a_async=0;
   /* ASTC arrays: the leading levels over 32x32 of every layer decode in the background as well (Prime 4 streams
      256x256x64 and 512x512x16 arrays while you walk: 10-25 ms each on this thread, a hitch per texture) */
-  int a_arr=0; if(t->f.astc && t->target==GL_TEXTURE_2D_ARRAY && t->levels>1 && aj_on()){ while(a_arr+1<(int)t->levels && (u64)(t->w>>a_arr)*(t->h>>a_arr)>32u*32u) a_arr++; }   /* each layer of a level is its own job: down to 64x64, a layer is small enough that only the job count matters */
+  int a_arr=0; { static int gall=-1; if(gall<0) gall=getenv("SWR_ASTC_SPLIT")==NULL; if(t->f.astc && t->target==GL_TEXTURE_2D_ARRAY && t->levels>1 && (!astc_gpu_on() || !gall) && aj_on()){ while(a_arr+1<(int)t->levels && (u64)(t->w>>a_arr)*(t->h>>a_arr)>32u*32u) a_arr++; }   /* each layer of a level is its own job: down to 64x64, a layer is small enough that only the job count matters */ }
   { static int said; t->nup++; if(said<4000 && getenv("SWR_TRACE_UPLOADS") && plat_ns()-g_upl_t0>(u64)atoi(getenv("SWR_TRACE_UPLOADS"))*1000000000ull){ said++; LOG("texture upload %ux%ux%u levels %u fkey %x %llu KB (upload %u)\n",t->w,t->h,t->d,t->levels,t->fkey,(unsigned long long)t->size>>10,t->nup); } }
   { static int e=-1; if(e<0){ e=getenv("SWR_UPLOAD_COPY")!=NULL; if(e) g_upload_direct=0; } }
   const GlFmt* f=&t->f;
@@ -523,12 +544,33 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
       else { for(u32 y=0;y<th;y++) memcpy(lin+(u64)y*rowb,src+(u64)y*t->pitch,rowb); }
       upload_unpack_ns+=plat_ns()-upload_stage; upload_stage=plat_ns();
       const u8* up=lin; u8* dec=NULL;
+      /* the large levels of an ASTC texture decode in the background even with the GPU decoder (2026-11-22): an area load
+         brings 117 MB of ASTC at once, 450 MB of pixels, and the GPU decoder took 250-290 ms of GPU time for it in one
+         frame (the swap after it: VRAM +1 GB, the GPU at 98%). The small levels still decode here, so the texture shows at
+         once and its sharp levels follow over the next frames (aj_drain). OFF by default: the sharp levels came 0.5 s late on
+         average and 1.4 s at worst, soft textures (glass) the player saw, and the load still took 124 ms. SWR_ASTC_SPLIT=1: on */
+      static int gpu_all=-1; if(gpu_all<0) gpu_all=getenv("SWR_ASTC_SPLIT")==NULL;
+      int go_async= !gpu_all && ((f->astc && t->target==GL_TEXTURE_2D && layers==1 && l+1<t->levels && a_async==(int)l && (u64)lw*lh>128u*128u && aj_on()) || (int)l<a_arr);
+      if(f->astc && t->target!=GL_TEXTURE_1D && astc_gpu_on() && !go_async && !tex_atmo(t)){   /* decoded on the GPU into a pixel buffer, filled from it at once (astc_gl.inc) */
+        astc_gpu_decode(lin,lw,lh,t->target==GL_TEXTURE_3D? ld : 1,f->bw,f->bh);
+        upload_decode_ns+=plat_ns()-upload_stage; upload_stage=plat_ns();
+        if(t->target==GL_TEXTURE_2D) glTexSubImage2D(GL_TEXTURE_2D,l,0,0,lw,lh,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        else if(t->target==GL_TEXTURE_2D_ARRAY || t->target==GL_TEXTURE_CUBE_MAP_ARRAY) glTexSubImage3D(t->target,l,0,0,layer,lw,lh,1,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        else if(t->target==GL_TEXTURE_CUBE_MAP) glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X+layer,l,0,0,lw,lh,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        else if(t->target==GL_TEXTURE_3D) glTexSubImage3D(GL_TEXTURE_3D,l,0,0,0,lw,lh,ld,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0); upload_driver_ns+=plat_ns()-upload_stage;
+        lin_rel(lin,bps); if(!direct) upload_release(&upload_source,src); off+= t->bl? lsz : (u64)t->pitch*th; continue; }
       /* ld is 1 unless this is a 3D texture: every slice is decoded and uploaded, not only the first (the rest used to come from past the end of the buffer, so the fog noise of the Ice Belt lake was garbage) */
       if((f->astc||f->dec) && !(dec=upload_buffer(&upload_decoded,(u64)lw*lh*ld*4+64))){ upload_release(&upload_linear,lin); if(!direct) upload_release(&upload_source,src); off+= t->bl? lsz : (u64)t->pitch*th; continue; }
       if((f->astc && t->target==GL_TEXTURE_2D && layers==1 && l+1<t->levels && a_async==(int)l && (u64)lw*lh>128u*128u && aj_on()) || (int)l<a_arr){
         aj_push(t,l,layer,lw,lh,f->bw,f->bh,lin,(size_t)rowb*th); if(!a_arr) a_async++;
         upload_release(&upload_decoded,dec); upload_release(&upload_linear,lin); if(!direct) upload_release(&upload_source,src); off+= t->bl? lsz : (u64)t->pitch*th; continue; }
       if(f->astc){ for(u32 z=0;z<ld;z++) astc_decode_par(lin+(u64)z*rowb*th,lw,lh,f->bw,f->bh,dec+(u64)z*lw*lh*4); up=dec; }
+      if(tex_atmo(t) && dec){ static int fml, fmd; u64 sr=0,sg=0,sb=0,sa=0, n=(u64)lw*lh*ld;   /* build 9: what the family's decoded pixels actually look like, per level; build 13: && dec - the flag now covers driver-path BPTC textures too, and dec only exists for CPU-decoded ones: build 12 ran this block with dec=NULL on the first multi-level BPTC upload (the atmosphere cube) and crashed the session (signal 11 at tex_upload_+0x1240) */
+        for(u64 k=0;k<n;k++){ sr+=dec[k*4]; sg+=dec[k*4+1]; sb+=dec[k*4+2]; sa+=dec[k*4+3]; }
+        if(fml<80){ fml++; LOG("gpu: atmo-family decode %ux%u L%u of %u at %llx %s: mean rgb %.1f %.1f %.1f a %.1f\n", lw,lh,l,t->levels,(unsigned long long)t->gva,t->target==GL_TEXTURE_CUBE_MAP? "cube":"2d", n? (double)sr/n:0.0, n? (double)sg/n:0.0, n? (double)sb/n:0.0, n? (double)sa/n:0.0); }
+        if((l==0 || l==t->levels-1) && fmd<48){ fmd++; char pth[96]; snprintf(pth,sizeof pth,"texfam_%llx_r%u_l%u.ppm",(unsigned long long)t->gva,t->dyn_refreshes,l);   /* build 11: the refresh generation is in the name, so pre- and post-refresh pixels of a family texture coexist and can be diffed: post-refresh still magenta = decode/layout branch, post-refresh sane but veil on screen = shader/CB branch */
+          FILE* fo=fopen(pth,"wb"); if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh); for(u64 k=0;k<n;k++) fwrite(dec+k*4,1,3,fo); fclose(fo); } } }
       else if(f->dec){ for(u32 z=0;z<ld;z++){ u32* o=(u32*)dec+(u64)z*lw*lh; const u8* sl=lin+(u64)z*rowb*th;
         if(f->dec<10){ swr_bc_decode(f->dec,sl,lw,lh,o); }
         else { const u16* q=(const u16*)sl; for(u32 y=0;y<lh;y++) for(u32 x=0;x<lw;x++){ u32 v=q[(size_t)y*(rowb/2)+x], rr,gg,bb,aa;
@@ -553,7 +595,9 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
         else if(t->target==GL_TEXTURE_2D) glCompressedTexSubImage2D(GL_TEXTURE_2D,l,0,0,lw,lh,f->ifmt,isz,up);
         else if(t->target==GL_TEXTURE_2D_ARRAY || t->target==GL_TEXTURE_CUBE_MAP_ARRAY) glCompressedTexSubImage3D(t->target,l,0,0,layer,lw,lh,1,f->ifmt,isz,up);
         else if(t->target==GL_TEXTURE_CUBE_MAP) glCompressedTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X+layer,l,0,0,lw,lh,f->ifmt,isz,up);
-        else if(t->target==GL_TEXTURE_3D) glCompressedTexSubImage3D(GL_TEXTURE_3D,l,0,0,0,lw,lh,ld,f->ifmt,isz*ld,up);
+        else if(t->target==GL_TEXTURE_3D){ u8* v= g_vtc && up && ld>1 && vtc_fmt(f->ifmt)? malloc((size_t)isz*ld) : NULL;   /* NVIDIA's 4x4x4 order (g_vtc) */
+          if(v) vtc_order(up,v,tw,th,ld,f->bpp);
+          glCompressedTexSubImage3D(GL_TEXTURE_3D,l,0,0,0,lw,lh,ld,f->ifmt,isz*ld,v? v : up); free(v); }
       } else {
         GLenum fm= (f->astc||f->dec)? GL_RGBA : f->fmt, ty= (f->astc||f->dec)? GL_UNSIGNED_BYTE : f->type;
         if(t->target==GL_TEXTURE_2D) glTexSubImage2D(GL_TEXTURE_2D,l,0,0,lw,lh,fm,ty,up);
@@ -561,6 +605,48 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
         else if(t->target==GL_TEXTURE_CUBE_MAP) glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X+layer,l,0,0,lw,lh,fm,ty,up);
         else if(t->target==GL_TEXTURE_3D) glTexSubImage3D(GL_TEXTURE_3D,l,0,0,0,lw,lh,ld,fm,ty,up);
         else if(t->target==GL_TEXTURE_1D) glTexSubImage2D(GL_TEXTURE_2D,l,0,0,lw,1,fm,ty,up);
+      }
+      if(f->compressed && !f->astc && !f->dec && f->ifmt>=0x8E8C && f->ifmt<=0x8E8F){   /* build 12: BPTC-family diagnostic. The atmosphere cube (guest format 0x11, ifmt 0x8E8F) is the texture the veil's effect binds, and its family was declared 4x4 blocks while BPTC blocks are 8x4: every level was sized, copied and uploaded at double the bytes and the wrong row stride. This answers, on the same bytes: did the driver accept the compressed upload (GL error), what does the driver's decode look like (GPU readback = the pixels the shader samples), what does a correct BC6H/BC7 CPU decode look like, and what does an ASTC 4x4 CPU decode look like (the rival hypothesis for 16-byte 4x4 blocks). Files land in the game folder; cap 4 textures, level 0, face 0. SWR_BPTC_GEO4=1 restores the old geometry */
+        static int bdiag_said; u32 berr=glGetError();
+        if(bdiag_said<12){ bdiag_said++; LOG("gpu: bptc-diag %ux%u levels=%u at %llx layer %u L%u ifmt %x: driver compressed upload %s (err 0x%x)\n",t->w,t->h,t->levels,(unsigned long long)t->gva,layer,l,f->ifmt,berr? "REPORTED AN ERROR":"accepted",(unsigned)berr); }
+        static int bdiag_n, bdiag_off=-1, bskip_said; if(bdiag_off<0) bdiag_off=getenv("SWR_BPTC_DIAG")!=NULL;   /* build 15.1: kill switch */
+        if(layer==0 && l==0 && bdiag_n<4 && lw>1){
+          /* build 15.1: the Dec 11 11:57 scripted run died with glibc 'corrupted size vs. prev_size' right in this
+             stage, on 620x620 - the first NON-multiple-of-8 and first non-power-of-two width the pixel stage ever
+             saw (the cube's 128 and the LUT's 256 proved safe across builds 12-14). Suspects: an edge write past
+             the exactly-sized decode buffers on an odd/partial block row. So: skip the pixel stage for dims that
+             are not clean multiples (lw%8, lh%4), pad every buffer 64 KB so any edge write lands in padding, and
+             query the GL error right after the readback so an incomplete texture's zeros are never read as content. */
+          if(bdiag_off || (lw%8) || (lh%4)){ if(bskip_said<8){ bskip_said++; LOG("gpu: bptc-diag pixel stage skipped at %llx %ux%u (off=%d lw%%8=%u lh%%4=%u): heap-corruption guard, see the build 15.1 comment\n",(unsigned long long)t->gva,t->w,t->h,bdiag_off,(unsigned)(lw%8),(unsigned)(lh%4)); } }
+          else { bdiag_n++;
+          u32 kind= (f->ifmt==0x8E8C || f->ifmt==0x8E8D)? 7 : 8;   /* BC7 family / BC6H family */
+          u32 lsz0=(u32)(rowb*th); double cr=0,cg=0,cbl=0,ar=0,ag=0,ab=0,gr=0,gg=0,gb=0; u64 cn=0,an=0,gn=0, neg=0, bad=0; float mn=1e30f, mx=-1e30f;
+          u32* oc=(u32*)calloc((size_t)lw*lh+16384,4); u8* oa=(u8*)calloc((size_t)lw*lh*4+65536,1); float* og=(float*)calloc((size_t)lw*lh*4+16384,4); u8* g2=NULL; FILE* fo; char pth[128];   /* build 15.1: 64 KB of padding past the exact size on every buffer; the loops index k<lw*lh so the padding is never read */
+          if(oc && swr_bc_decode(kind,lin,lw,lh,oc)){ for(u32 k=0;k<lw*lh;k++){ cr+=(oc[k]&0xFF); cg+=(oc[k]>>8)&0xFF; cbl+=(oc[k]>>16)&0xFF; } cn=lw*lh;
+            snprintf(pth,sizeof pth,"bptcdiag_%llx_l0_bptc.ppm",(unsigned long long)t->gva); fo=fopen(pth,"wb");
+            if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh); for(u32 k=0;k<lw*lh;k++){ u8 px[3]; px[0]=oc[k]&0xFF; px[1]=(oc[k]>>8)&0xFF; px[2]=(oc[k]>>16)&0xFF; fwrite(px,1,3,fo); } fclose(fo); } }
+          g2=(u8*)malloc((size_t)lsz0*2); if(g2 && oa){ gmem_read(t->gva+off,g2,(size_t)lsz0*2); astc_decode_image(g2,lw,lh,4,4,oa);
+            for(u32 k=0;k<lw*lh;k++){ ar+=oa[k*4]; ag+=oa[k*4+1]; ab+=oa[k*4+2]; } an=lw*lh;
+            snprintf(pth,sizeof pth,"bptcdiag_%llx_l0_astc.ppm",(unsigned long long)t->gva); fo=fopen(pth,"wb");
+            if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh); fwrite(oa,3,(size_t)lw*lh,fo); fclose(fo); } }
+          { GLenum rtf= t->target==GL_TEXTURE_CUBE_MAP? (GLenum)GL_TEXTURE_CUBE_MAP_POSITIVE_X : t->target;   /* no rebind: image functions take the face/target enum and act on the texture the upload loop already bound */
+            if(og){ glGetTexImage(rtf,0,GL_RGBA,GL_FLOAT,og); { u32 rerr=glGetError(); if(rerr) LOG("gpu: bptc-diag readback %ux%u at %llx: glGetTexImage err 0x%x - the texture is incomplete or the format combo is invalid, so the gpu.ppm below is calloc zeros, NOT what the GPU holds\n",lw,lh,(unsigned long long)t->gva,(unsigned)rerr); } mb_reset();
+              int hdr= f->ifmt==0x8E8E || f->ifmt==0x8E8F;
+              snprintf(pth,sizeof pth,"bptcdiag_%llx_l0_gpu.ppm",(unsigned long long)t->gva); fo=fopen(pth,"wb");
+              if(fo){ fprintf(fo,"P6\n%u %u\n255\n",lw,lh);
+                for(u32 y=0;y<lh;y++) for(u32 x=0;x<lw;x++){ u8 px[3];
+                  for(int c=0;c<3;c++){ float v=og[((size_t)y*lw+x)*4+c];
+                    if(v!=v || v>1e30f || v<-1e30f){ bad++; v=0; }
+                    else { if(v<mn) mn=v; if(v>mx) mx=v; }
+                    if(hdr) v=v/(1.f+v); if(v<0){ neg++; v=0; } if(v>1) v=1;
+                    px[c]=(u8)(v*255.f+0.5f); if(c==0) gr+=v; else if(c==1) gg+=v; else gb+=v; }
+                  fwrite(px,1,3,fo); }
+                fclose(fo); }
+              gn=(u64)lw*lh; } }
+          LOG("gpu: bptc-diag %ux%u at %llx L0 ifmt %x: cpu-as-BC%d mean %.1f %.1f %.1f (%llu px) | cpu-as-ASTC4x4 mean %.1f %.1f %.1f | gpu readback mean %.3f %.3f %.3f min %.4g max %.4g, %llu negative, %llu invalid -> bptcdiag_%llx_l0_bptc/astc/gpu.ppm\n",
+              t->w,t->h,(unsigned long long)t->gva,f->ifmt,kind==7? 7 : 6, cn? cr/cn : 0,cn? cg/cn : 0,cn? cbl/cn : 0,(unsigned long long)cn,
+              an? ar/an : 0,an? ag/an : 0,an? ab/an : 0, gn? gr/gn : 0,gn? gg/gn : 0,gn? gb/gn : 0,(double)mn,(double)mx,(unsigned long long)neg,(unsigned long long)bad,(unsigned long long)t->gva);
+          free(oc); free(oa); free(og); free(g2); } }
       }
       if(bps>=0){ glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0); bp_done(bps); }
       upload_driver_ns+=plat_ns()-upload_stage;
@@ -576,6 +662,8 @@ static void tex_upload_(Tex* t){ if(!g_upl_t0) g_upl_t0=plat_ns(); st_tex_up+=t-
 
 }
 static u32 g_tex_bud_frame; static i64 g_tex_bud; static u64 st_tex_chk;
+static u32 g_dyn_bud_frame; static i64 g_dyn_bud;   /* dynamic-content refresh: own budget, so one streamed volume cannot starve it */
+static u32 g_prov_bud_frame; static i64 g_prov_bud;   /* build 21: provisional-texture settling gets its own budget too, so a load burst cannot starve it and it cannot starve the generic path */
 
 static u64 fast_hash(const u8* p, u64 size, int sampled){
   const u64* q=(const u64*)p; u64 n=size/8, step= (sampled && n>8192)? 16 : 1;   /* sample one word per 128 bytes */
@@ -623,7 +711,59 @@ static u64 tex_creation_ns,tex_creation_names_ns,tex_creation_storage_ns,tex_cre
 static Tex* tex_create(u64 gva, u32 w, u32 h, u32 d, u32 levels, GLenum target, GlFmt f, u32 fkey, u32 bl, u32 bh, u32 bd, u32 pitch, int is_rt){
   u64 creation_start=plat_ns(),creation_stage; tex_creation_calls++;
   g_tmap_gen++;
+  /* build 8 (veil hunt): the atmosphere/grade family (small multi-level ASTC: 4x4, 64x64, 128-cube, uploaded
+     once at area load and never written by any GPU op, DMA or CPU write again in the port) skips the driver's
+     compressed upload and decodes with the runtime's own decoder instead. The compressed path (tex_format's hw-ASTC
+     rewrite) hands the guest's raw blocks to the driver to decode at sample time; that is the prime suspect for
+     the scan/save white veil, a pure artifact per the console check. These textures are tiny, so the CPU cost at
+     area load is nothing. SWR_ASTC_HW_ATMO=1: keep the driver path */
+  { static int atmo_hw=-1; if(atmo_hw<0) atmo_hw=getenv("SWR_ASTC_HW_ATMO")!=NULL;
+    if(!atmo_hw && !f.astc && f.compressed && !f.dec && f.ifmt>=0x93B0 && f.ifmt<=0x93DD &&
+       (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP) && levels>1 && w<=128 && h<=128){
+      f.astc=1; f.ifmt= f.ifmt>=0x93D0 ? (GLenum)GL_SRGB8_ALPHA8 : (GLenum)GL_RGBA8;
+      static int msaid; if(msaid<12){ msaid++; LOG("gpu: small multi-level ASTC %ux%u levels=%u at %llx: decoded by the runtime, not the driver's compressed upload (SWR_ASTC_HW_ATMO=1 keeps the driver path)\n", w,h,levels,(unsigned long long)gva); } } }
+  /* build 14 (veil hunt): the BPTC family (guest 0x17/0x10/0x11 -> driver ifmt 0x8E8C-0x8E8F: BC7/BPTC-UNORM,
+     BPTC signed/unsigned float) is decoded by the runtime's own BCn decoder and uploaded as RGBA8, because the
+     NVIDIA driver REJECTS the compressed uploads (err 0x501 GL_INVALID_VALUE on levels 0-4; the texture stays
+     incomplete and samples black) even with build 12's correct 8x4 block geometry. The CPU decoder
+     (swr_bc_decode kind 7=BC7, 8=BC6H) reads the same bytes and produces correct pixels (proven by the
+     bptc-diag: the cube's L0 decodes to a plausible mean 121/121/104, the 256x256 into 3331 structured
+     colors). This rides the existing f->dec machinery exactly like the GLES non-native-BC fallback. The
+     8-bit RGBA8 clamp on BC6H HDR output is a known trade (values >1.0 clip); if the sky reads too dim or
+     flat, the next step is GL_RGBA16F float storage + a float upload. SWR_BPTC_HW=1 keeps the driver path. */
+  /* build 15: build 14's rewrite was scoped too wide and broke the whole scene. The Dec 11 11:21 session log
+     shows it caught the 640x320x736 volumetric-fog volume (guest 0x11, 75 MB compressed): 5.4 SECONDS of
+     single-threaded BC6H decode on the GPU thread inside one texture upload, 602 MB of decoded RGBA8 in VRAM,
+     and the fog's HDR float data clamped to 8-bit - volumetric fog touches every pixel of an area, so that
+     alone makes all rendering look broken. It also caught 620x620x4 (guest 0x10 -> 0x8E8E BC6H SIGNED float),
+     which decode_bc6 decodes as UNSIGNED (the public API has no signed pass-through) = a garbage LUT volume.
+     The scope is now 2D and CUBE_MAP only, and only the proven ifmts (0x8E8C/8D BC7, 0x8E8F BC6H-unsigned):
+     the 2D/cube BPTC textures the driver rejects (err 0x501) and the CPU decode is proven on (the atmosphere
+     cube, the 256x256 LUT). 3D textures, arrays and signed float ride the driver path exactly as before.
+     SUPERSEDED by build 16 below: even this scoped rewrite corrupted the arm/visor textures (A/B vs the driver
+     path, Dec 12), so the rewrite is opt-in now. */
+  /* build 16 (veil hunt): the CPU decode is now OPT-IN (SWR_BPTC_CPU=1); the driver's compressed path is the default.
+     The A/B that settled it, Dec 12, same scripted replay (veil_test.csv, the recorded Dec 11 trace) on nvidia:
+     run A = build 15.1 default (CPU decode of 2D/cube 0x8E8C-F), run B = SWR_BPTC_HW=1 (driver path). B renders
+     clean: the arm/visor textures in the scan view show real pixels; A shows rainbow static on exactly those
+     textures. The bptc-diag means ("plausible") never caught it: the CPU decode's damage is block-level,
+     top rows sane and the rest noise (see the archived bptcdiag_*_bptc.ppm: 5bb2fb000 is white over the top
+     quarter and static below, 5c758e200 the same split) - the decode walks past the level's real data. And the
+     0x501 the whole rewrite was justified by reproduces identically on the driver path (run B's diag) WITHOUT
+     corrupting what renders: on this driver it is cosmetic, not fatal. So builds 14-15 chased a red herring and
+     the rewrite itself was the corruption RiRi photographed at 11:21 on Dec 11. The geometry fix (build 12),
+     the diag and the atmo refresh all stay; only the decode default flips. SWR_BPTC_CPU=1 re-arms the rewrite
+     for whoever wants it. */
+  { static int bptc_cpu=-1; if(bptc_cpu<0) bptc_cpu=getenv("SWR_BPTC_CPU")!=NULL;
+    if(bptc_cpu && f.compressed && !f.astc && !f.dec && (f.ifmt==0x8E8C || f.ifmt==0x8E8D || f.ifmt==0x8E8F)
+       && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP)){
+      f.dec= (u8)((f.ifmt==0x8E8C || f.ifmt==0x8E8D)? 7 : 8);   /* BC7 / BC6H unsigned; 0x8E8E signed float is out of scope: decode_bc6 has no signed pass-through */
+      f.ifmt= f.ifmt==0x8E8D ? (GLenum)GL_SRGB8_ALPHA8 : (GLenum)GL_RGBA8;
+      f.fmt=GL_RGBA; f.type=GL_UNSIGNED_BYTE;
+      static int bsaid; if(bsaid<12){ bsaid++; LOG("gpu: BPTC-family %ux%u levels=%u at %llx: decoded by the runtime's BCn decoder (kind %d), not the driver's compressed upload (SWR_BPTC_CPU=1 opt-in; build 17: with the 4x4 geometry reverted the driver path is expected to accept these again - if it still logs 0x501 for them, the build 12 geometry was not the whole story)\n", w,h,levels,(unsigned long long)gva,f.dec); } } }
   Tex* t=calloc(1,sizeof *t); t->swz[0]=GL_RED; t->swz[1]=GL_GREEN; t->swz[2]=GL_BLUE; t->swz[3]=GL_ALPHA; t->gva=gva; t->w=w; t->h=h; t->d=d; t->levels=levels; t->target=target; t->f=f; t->fkey=fkey; t->bl=bl; t->bh=bh; t->bd=bd; t->pitch=pitch; t->is_rt=is_rt;
+  t->atmo= (f.astc || (f.compressed && ((f.ifmt>=0x93B0 && f.ifmt<=0x93DD) || (f.ifmt>=0x8E8C && f.ifmt<=0x8E8F)))) && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP) && levels>1 && w<=128 && h<=128;   /* build 10: the atmosphere/grade family, flagged for every decode mode; build 12: the BPTC family joins, so the atmosphere cube itself gets the 4-frame refresh gate and ATMO-FAMILY tagging */
+  t->prov= (f.astc || f.compressed) && !is_rt && !t->atmo && (target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP);   /* build 21: provisional - the guest CPU fills compressed textures after the port uploads them and nothing marks the write, so these are re-checked on their own budget until their bytes settle (see the provisional refresh block) */
   creation_stage=plat_ns();
   glGenTextures(1,&t->id); glBindTexture(target,t->id);
   tex_creation_names_ns+=plat_ns()-creation_stage; creation_stage=plat_ns();
@@ -631,6 +771,7 @@ static Tex* tex_create(u64 gva, u32 w, u32 h, u32 d, u32 levels, GLenum target, 
   if(target==GL_TEXTURE_2D || target==GL_TEXTURE_CUBE_MAP) glTexStorage2D(target,levels,ifmt,sw,sh);
   else if(target==GL_TEXTURE_CUBE_MAP_ARRAY) glTexStorage3D(target,levels,ifmt,sw,sh,d*6>6? d : 6);
   else glTexStorage3D(target,levels,ifmt,sw,sh,d);
+  if(ifmt>=0x8E8C && ifmt<=0x8E8F){ u32 serr=glGetError(); if(serr){ static int ssaid; if(ssaid<8){ ssaid++; LOG("gpu: BPTC storage %ux%u levels=%u ifmt %x at %llx: glTexStorage reported err 0x%x (cleared here so later stages attribute their own errors; if this fires the texture is incomplete and every compressed upload to it fails, which is the 0x501 the diag kept showing)\n",w,h,levels,ifmt,(unsigned long long)gva,(unsigned)serr); } } }
   tex_creation_storage_ns+=plat_ns()-creation_stage;
   glTexParameteri(target,GL_TEXTURE_MAX_LEVEL,(GLint)levels-1);
   t->last_used=g_frame; u32 k=hkey(gva); t->next=texh[k]; texh[k]=t;
@@ -741,6 +882,8 @@ static Tex* vol_from_slices(Tex* rt0, u64 gva, u32 w, u32 h, u32 d, GlFmt f, u32
 
 static int getenv_cached_nomip(void){ static int v=-1; if(v<0) v=getenv("SWR_NO_RT_MIPS")!=NULL; return v; }
 static int getenv_cached_coherence(void){ static int v=-1; if(v<0) v=getenv("SWR_TEXTURE_COHERENCE_TEST")!=NULL; return v; }
+static int getenv_cached_dynrefresh(void){ static int v=-1; if(v<0) v=getenv("SWR_NO_DYN_REFRESH")!=NULL; return v; }
+static int getenv_cached_prov(void){ static int v=-1; if(v<0) v=getenv("SWR_NO_PROVISIONAL")!=NULL; return v; }
 static int getenv_cached_depthregs(void){ static int v=-1; if(v<0) v=getenv("SWR_DEPTH_REGS")!=NULL; return v; }
 
 /* the render target holding face/layer y of a level: its own RT, or layer y of the level's RT drawn with all layers
@@ -923,6 +1066,12 @@ static void gl_selftest(void){
    slabs are hashed every frame in turn (a full sweep in about 16 frames) and only the changed ones are uploaded.
    SWR_NO_SLABS=1: whole uploads as before */
 static u64 st_slab_up, st_slab_ns;
+/* fill: a new volume isn't uploaded whole but left to slab_poll, slab by slab under the per-frame budget (g_slab_bud).
+   NVIDIA on Windows: a door or a load brings six such volumes at once, 210-450 ms each there even from ordinary memory,
+   a 1.5-2 s freeze; filled over about two seconds instead, the lighting completes while the game keeps running.
+   SWR_SLAB_FILL=0 / 1 turns it off / on anywhere, SWR_SLAB_MB the budget (8 MB a frame, about 13 ms on that card) */
+static u64 g_slab_bud; static u32 g_slab_bud_frame; static int g_slab_fill=-1;
+int g_opt_slab_min_mb=16, g_opt_slab_fill=-1, g_opt_slab_mb=8;   /* ini slab_min_mb / slab_fill / slab_mb */
 /* The volumes are not contiguous in host memory (their uploads read them piecewise): a slab is hashed page by page then,
    one word in 16 like fast_hash samples. With only the contiguous case handled every slab hashed to 0, no brick the game
    streamed in was ever seen, and a new area's lighting stayed empty: the arm cannon and everything lit by the volumes
@@ -933,9 +1082,12 @@ static u64 slab_hash(Tex* t, u32 i){ u64 a=t->gva+(u64)i*t->slb; u8* p=gmem_ptr(
     if(cpu){ const u64* q=(const u64*)GP(cpu); for(u64 k=0;k<n/8;k+=16) h=(h^q[k])*0x100000001B3ull; } else h=(h^o)*0x100000001B3ull;
     o+=n; }
   return h; }
-static int slab_setup(Tex* t){
+static int slab_setup(Tex* t, int fill){
   static int off=-1; if(off<0) off=getenv("SWR_NO_SLABS")!=NULL;
-  if(off || t->slh || t->target!=GL_TEXTURE_3D || t->levels!=1 || !t->bl || t->size<(32u<<20) || t->f.astc || t->f.dec) return 0;
+  /* ini slab_min_mb: 19 MB volumes, re-uploaded whole five in a row at a door, were 250-350 ms freezes (MEASURED
+     2026-11-09, 47 uploads of 50-70 ms in the intro). Was 32 MB, which they just missed */
+  extern int g_opt_slab_min_mb;
+  if(off || t->slh || t->target!=GL_TEXTURE_3D || t->levels!=1 || !t->bl || t->size<((u64)g_opt_slab_min_mb<<20) || t->f.astc || t->f.dec) return 0;
   const GlFmt* f=&t->f; u32 tw=(t->w+f->bw-1)/f->bw, th=(t->h+f->bh-1)/f->bh, rowb=tw*f->bpp, lbh=0;
   u64 lsz=bl_level_size(t->w,t->h,t->d,f,t->bh,t->bd,0,&lbh);
   u32 lbd=t->bd; while(lbd>0 && t->d<=(1u<<(lbd-1))) lbd--;
@@ -944,8 +1096,8 @@ static int slab_setup(Tex* t){
   if(!sb || (u64)n*sb!=lsz || n<2 || (u64)n<<lbd < t->d){ static int nd; if(nd<8){ nd++; LOG("slab layout mismatch: lsz %llu slab %llu n %u lbh %u lbd %u\n",(unsigned long long)lsz,(unsigned long long)sb,n,lbh,lbd); } return 0; }
   t->slh=malloc((size_t)n*8); if(!t->slh) return 0;
   t->nsl=n; t->slb=sb; t->slz=1u<<lbd; t->sl_lbh=lbh; t->sl_lbd=lbd; t->sl_rowb=rowb; t->sl_th=th; t->slcur=0;
-  for(u32 i=0;i<n;i++) t->slh[i]=slab_hash(t,i);
-  static int said; if(said<8){ said++; LOG("gpu: 3D texture %ux%ux%u at %llx (%llu MB) is updated by slab: %u slabs of %u slices\n",t->w,t->h,t->d,(unsigned long long)t->gva,(unsigned long long)(t->size>>20),n,t->slz); }
+  for(u32 i=0;i<n;i++) t->slh[i]= fill? slab_hash(t,i)^1 : slab_hash(t,i);   /* fill: every slab differs, so each is uploaded */
+  static int said; if(said<8){ said++; LOG("gpu: 3D texture %ux%ux%u at %llx (%llu MB) is updated by slab: %u slabs of %u slices%s\n",t->w,t->h,t->d,(unsigned long long)t->gva,(unsigned long long)(t->size>>20),n,t->slz,fill? ", filled over the next frames" : ""); }
   return 1; }
 static void slab_upload(Tex* t, u32 i){
   u32 z0=i*t->slz, nz=t->slz; if(z0>=t->d) return; if(z0+nz>t->d) nz=t->d-z0;
@@ -954,13 +1106,19 @@ static void slab_upload(Tex* t, u32 i){
   size_t n=(size_t)t->sl_rowb*t->sl_th*nz; u8* lin=malloc(n); if(!lin){ free(own); return; }
   DsJob dj={lin,src,t->slb,t->sl_rowb,t->sl_th,t->sl_lbh,t->sl_lbd}; pf_run(ds_rows,&dj,nz*t->sl_th,(u32)((256u<<10)/(t->sl_rowb? t->sl_rowb : 1)));
   glBindTexture(GL_TEXTURE_3D,t->id); glPixelStorei(GL_UNPACK_ALIGNMENT,1); glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
+  if(t->f.compressed && g_vtc && nz>1 && vtc_fmt(t->f.ifmt) && t->f.bpp){   /* NVIDIA's 4x4x4 order (g_vtc); slabs start at multiples of 16 slices */
+    u8* v=malloc(n); if(v){ vtc_order(lin,v,t->sl_rowb/t->f.bpp,t->sl_th,nz,t->f.bpp); free(lin); lin=v; } }
   if(t->f.compressed) glCompressedTexSubImage3D(GL_TEXTURE_3D,0,0,0,(GLint)z0,t->w,t->h,nz,t->f.ifmt,(GLsizei)n,lin);
   else glTexSubImage3D(GL_TEXTURE_3D,0,0,0,(GLint)z0,t->w,t->h,nz,t->f.fmt,t->f.type,lin);
   free(lin); free(own); mb_reset(); st_slab_up++; }
 /* check k slabs from the cursor (k = all when the whole texture may have changed) */
 static void slab_poll(Tex* t, u32 k){
   u64 t0=plat_ns(); if(k>t->nsl) k=t->nsl; u32 changed=0;
-  for(u32 q=0;q<k;q++){ u32 i=t->slcur; t->slcur=(t->slcur+1)%t->nsl; u64 h=slab_hash(t,i); if(h!=t->slh[i]){ t->slh[i]=h; slab_upload(t,i); changed++; } }
+  if(g_slab_bud_frame!=g_frame){ g_slab_bud_frame=g_frame; const char* e=getenv("SWR_SLAB_MB"); g_slab_bud= g_slab_fill? (u64)(e? atoi(e) : 8)<<20 : ~0ull; }
+  for(u32 q=0;q<k;q++){ u32 i=t->slcur; u64 h=slab_hash(t,i);
+    if(h!=t->slh[i]){ if(g_slab_bud<t->slb) break;   /* this frame's budget is spent: the next frame goes on from this slab */
+      g_slab_bud-=t->slb; t->slh[i]=h; slab_upload(t,i); changed++; }
+    t->slcur=(t->slcur+1)%t->nsl; }
   if(changed){ t->zero3d=0; static int said; if(said<12){ said++; LOG("gpu: 3D texture %ux%ux%u at %llx: %u of %u slabs changed, uploaded those (%.1f ms)\n",t->w,t->h,t->d,(unsigned long long)t->gva,changed,t->nsl,(plat_ns()-t0)/1e6); } }
   st_slab_ns+=plat_ns()-t0; }
 static Tex* tex_from_tic_(u32* tic);
@@ -1051,6 +1209,33 @@ static Tex* tex_from_tic_(u32* tic){
         t->frame_checked=g_frame; u64 hq=plat_ns(); u64 hh=mem_hash(gva,t->size); st_tchk_ns+=plat_ns()-hq;
         if(hh!=t->hash){ t->hash=hh; tex_upload(t); t->stable=0; t->next_check=g_frame+4; }
         return t; }
+      /* Dynamic-content refresh: small multi-level non-compressed buffers are refilled by the CPU (console NVN
+         memory is shared, so no GPU op marks the write; the bloom/exposure source re-bound under several TIC
+         sizes is one). The generic check below backs off to sampled hashes every 20-120 frames and shares a
+         budget one streamed volume can exhaust, so these can stay black for minutes while effects sample them.
+         They get a guaranteed full hash check every 4 frames on their own budget instead. SWR_NO_DYN_REFRESH=1: off */
+      if(t->frame_checked!=g_frame && !t->slh && t->levels>1 && ((!t->f.astc && !t->f.compressed) || t->atmo) &&
+         t->size>0 && t->size<=(8u<<20) && (i32)(g_frame-t->next_check)>=0 && !getenv_cached_dynrefresh()){
+        static int dyn_said; if(!dyn_said){ dyn_said=1; LOG("gpu: dynamic-texture refresh active for small multi-level textures (SWR_NO_DYN_REFRESH=1 disables)\n"); }
+        if(g_dyn_bud_frame!=g_frame){ g_dyn_bud_frame=g_frame; g_dyn_bud=32u<<20; }
+        t->frame_checked=g_frame; t->next_check=g_frame+4;
+        if(g_dyn_bud>=(i64)t->size){ g_dyn_bud-=(i64)t->size; st_tex_chk+=t->size;
+          u64 hq=plat_ns(); u64 hh=mem_hash(gva,t->size); st_tchk_ns+=plat_ns()-hq;
+          if(hh!=t->hash){ t->hash=hh; t->dyn_refreshes++; tex_upload(t); t->stable=0;   /* build 11: count the refresh BEFORE the re-upload, so the family ppm dumps written during it carry the new generation (_r1_) beside the creation-time ones (_r0_) instead of overwriting them */
+            static int rsaid; if(rsaid<12){ rsaid++; LOG("gpu: %sdynamic texture %ux%u levels=%u at %llx: contents changed after upload, refreshed (%u so far)\n",t->atmo? "ATMO-FAMILY ":"",t->w,t->h,t->levels,(unsigned long long)t->gva,t->dyn_refreshes); } } }
+        return t; }
+      /* Build 21 provisional settling: a compressed texture whose guest bytes were not final at upload (the CPU fills shared NVN memory after the port uploads it, no DMA mark) is re-checked with a full hash every 4 frames on its own budget until the bytes come back identical twice, then it graduates to the normal backoff below. This is the black-Samus case: the generic path backs off to sampled hashes exactly during the load burst. SWR_NO_PROVISIONAL=1: off */
+      if(t->frame_checked!=g_frame && t->prov && !t->slh && t->size>0 && t->size<=(8u<<20) && (i32)(g_frame-t->next_check)>=0 && !getenv_cached_prov()){
+        static int prov_said; if(!prov_said){ prov_said=1; LOG("gpu: provisional compressed-texture settling active (SWR_NO_PROVISIONAL=1 disables)\n"); }
+        if(g_prov_bud_frame!=g_frame){ g_prov_bud_frame=g_frame; g_prov_bud=32u<<20; }
+        t->frame_checked=g_frame; t->next_check=g_frame+4;
+        if(g_prov_bud>=(i64)t->size){ g_prov_bud-=(i64)t->size; st_tex_chk+=t->size;
+          u64 hq=plat_ns(); u64 hh=mem_hash(gva,t->size); st_tchk_ns+=plat_ns()-hq;
+          if(hh!=t->hash){ t->hash=hh; t->prov_stable=0; t->dyn_refreshes++; tex_upload(t); t->stable=0;
+            static int prov_said2; if(prov_said2<12){ prov_said2++; LOG("gpu: provisional texture %ux%u levels=%u at %llx: contents changed after upload, refreshed (%u so far)\n",t->w,t->h,t->levels,(unsigned long long)t->gva,t->dyn_refreshes); } }
+          else if(++t->prov_stable>=2){ t->prov=0;
+            static int prov_said3; if(prov_said3<12){ prov_said3++; LOG("gpu: provisional texture %ux%u at %llx: bytes settled after %u refresh(es), normal checking resumes\n",t->w,t->h,(unsigned long long)t->gva,t->dyn_refreshes); } } }
+        return t; }
       /* change check: frequent at first, backs off while the texture stays the same, capped in MB per frame */
       if(t->frame_checked!=g_frame && (i32)(g_frame-t->next_check)>=0){
         if(g_tex_bud_frame!=g_frame){ g_tex_bud_frame=g_frame; g_tex_bud=24u<<20; }
@@ -1074,7 +1259,24 @@ static Tex* tex_from_tic_(u32* tic){
   u64 sz=0; u32 dd= target==GL_TEXTURE_3D? d : 1; for(u32 l=0;l<levels;l++) sz+=bl? bl_level_size(w,h,dd,&f,bh,bd,l,NULL) : (u64)pitch*((h+f.bh-1)/f.bh);
   if(target!=GL_TEXTURE_3D) sz*=d;
   t->size=sz; t->hash=mem_hash(gva,sz); t->frame_checked=g_frame; t->last_used=g_frame; t->dgen=g_dma_gen;
-  tex_upload(t); t->video_gen=video_surface_generation(gmem_ptr(gva,1),sz); slab_setup(t);
+  if(g_slab_fill<0){ const char* e=getenv("SWR_SLAB_FILL"); const char* ven=(const char*)glGetString(GL_VENDOR);
+    int auto_on= ven && strstr(ven,"NVIDIA")? 1 : 0;   /* the Linux ports: same whole-volume stalls were measured here */
+    g_slab_fill= e? atoi(e)!=0 : (g_opt_slab_fill>=0? g_opt_slab_fill!=0 : auto_on); }
+  /* a big volume fills in slab by slab (slab_setup) and keeps a hash per slab: the whole-texture hash isn't used for it */
+  int slf= g_slab_fill && slab_setup(t,1);
+  if(!slf){ t->hash=mem_hash(gva,sz); tex_upload(t); slab_setup(t,0); }
+  /* build 7: one-time content sample per multi-level memory texture: does the buffer hold data at upload time?
+     The bloom/exposure source and the atmosphere/grade family (4x4, 64x64, 128-cube, ASTC and not) upload once at
+     area load and are then never written by any GPU op, DMA or CPU change in the port; this says whether the
+     uploaded bytes were black or full, which splits "starved inputs" from "mis-rendered inputs" for the veil.
+     Capped at 40 lines and the first 2 MB per texture. */
+  int atmo_fam= t->atmo;
+  if(t->levels>1 && sz>0 && sz<=(8ull<<20)){ static int msaid, mfaid; int* mc= atmo_fam? &mfaid : &msaid; if(*mc<(atmo_fam? 200:40)){ (*mc)++;
+    u64 sum=0, mx=0, n=0, cap=sz<(1ull<<21)? sz : (1ull<<21);
+    for(u64 o=0;o<cap;o+=4096){ u8 b[64]; gmem_read(gva+o,b,64); for(int i=0;i<64;i++){ sum+=b[i]; n++; if(b[i]>mx) mx=b[i]; } }
+    LOG("gpu: multi-level texture %ux%u levels=%u fmt=%x at %llx: %llu bytes sampled at creation, mean byte %.2f max %llu\n",
+        w,h,levels,tic[0]&0x7FFFF,(unsigned long long)gva,(unsigned long long)n,n? (double)sum/(double)n : 0.0,(unsigned long long)mx); } }
+  t->video_gen=video_surface_generation(gmem_ptr(gva,1),sz);
   return t; }
 
 /* ============================================================ samplers */
@@ -1113,6 +1315,7 @@ extern int g_glsl_version;
 struct WJob;
 typedef struct Sh { u64 hash; u32 key2; int stage; GLuint gl; ShaderInfo si; struct Sh* next; int failed; char* src;
   GLuint sp; GLint uloc; int sps; struct WJob* sj; u32 clen; u64 qh; float lu[4]; int lu_ok; u64 skey; int xfb; struct WJob* sj_up;
+  GLuint pp; u64 pkey; u64 pt0; volatile int pflag; int pidx;   /* pp: one the driver is still compiling (sps 4) */
   u32 ia_req; u32 ia_last[64]; int ia_n; GLuint ia_sp; } Sh;   /* ia_req: the instanced attributes it was translated for, ia_last: the swr_iap last set on ia_sp (shader.h) */   /* sp: this shader's own separable program */
 static Sh* shh[1024];
 /* per-address cache. shader_hash walks the whole program (~50us per stage per draw on big shaders),
@@ -1477,8 +1680,36 @@ static int g_sep=-1; static GLuint g_pipe; static int g_pipe_on; static GLuint g
 static void prog_u4(GLuint p, GLint loc, int which, const float* v){ if(loc==ULOC_LAZY) glq_prog_uniform_named(p,which,v); else glProgramUniform4fv(p,loc,1,v); }
 static void sh_uloc(Sh* s){u64 start=plat_ns(); s->uloc= s->sp? ULOC_LAZY : -1;shader_uniform_ns+=plat_ns()-start; }
 
+/* Driver-parallel compile (async shader subsystem phase 2, ported from the sibling): a draw that reaches a shader
+   the driver has not built yet starts the compile on the driver's threads and comes back (sps 4 below); completion
+   is polled off the GL thread (pc_step, every 4th presented frame), so the GL thread never blocks in
+   glGetProgramiv while the driver's compiler runs. A draw that must have its shader now (g_must_wait: table draws
+   at level load, load-screen waits) drops the queued compile and builds it directly (sps 4 branch). Rate limit
+   SWR_COMPILES_PER_FRAME (default 2) keeps a burst of new compiles from freezing the GL thread (NVIDIA parses
+   each glCompileShader on it, 20-170 ms; a burst of dozens was a 1-1.5 s freeze). */
+typedef struct { GLuint p; volatile int* flag; } PcEnt;
+static Sh* g_pc[1024]; static int g_pc_n; static int g_must_wait;
+static u32 g_par_built; static u64 g_par_max; static u32 g_cpf_frame, g_cpf_n;   /* draws' new compiles this frame */
+typedef void (APIENTRY* PFN_GPIV_)(GLuint,GLenum,GLint*);
+static void e_pcheck(void* a){   /* on the GL thread */
+  static PFN_GPIV_ gp; if(!gp) gp=(PFN_GPIV_)backend_gl_proc("glGetProgramiv");
+  int n=*(int*)a; PcEnt* e=(PcEnt*)((char*)a+16);
+  for(int i=0;i<n;i++){ GLint d=0; gp(e[i].p,0x91B1 /* GL_COMPLETION_STATUS_KHR */,&d);
+    if(d){ GLint ok=0; gp(e[i].p,GL_LINK_STATUS,&ok); __atomic_store_n(e[i].flag,ok? 1 : 2,__ATOMIC_RELEASE); } } }
+static void pc_step(void){   /* GPU thread, every 4th frame: on NVIDIA the GL thread's glGetProgramiv waits while the
+     driver's compile threads hold its compiler (the sibling measured e_pcheck at 224 ms on average, 49 times in a session) */
+  if(g_frame&3) return;
+  int n=0; for(int i=0;i<g_pc_n;i++) if(!__atomic_load_n(&g_pc[i]->pflag,__ATOMIC_ACQUIRE)) n++;
+  if(!n) return;
+  extern void* glq_alloc(size_t sz, size_t extra, void (*ex)(void*)); extern void glq_commit(void); extern int glq_active(void);
+  size_t sz=16+(size_t)n*sizeof(PcEnt); char* a= glq_active()? (char*)glq_alloc(sz,0,e_pcheck) : (char*)malloc(sz);
+  *(int*)a=n; PcEnt* e=(PcEnt*)(a+16); int k=0;
+  for(int i=0;i<g_pc_n && k<n;i++) if(!__atomic_load_n(&g_pc[i]->pflag,__ATOMIC_ACQUIRE)){ e[k].p=g_pc[i]->pp; e[k].flag=&g_pc[i]->pflag; k++; }
+  if(glq_active()) glq_commit(); else { e_pcheck(a); free(a); } }
+static void pc_drop(Sh* s){ for(int i=0;i<g_pc_n;i++) if(g_pc[i]==s){ g_pc[i]=g_pc[--g_pc_n]; return; } }
+
 static int sh_sep_ready(Sh* s){
-  if(s->sps>=2){ if(s->sj_up){ int st=__atomic_load_n(&s->sj_up->state,__ATOMIC_ACQUIRE);   /* drawn with the pre-built stand-in: swap in the real one once built */
+  if(s->sps==2 || s->sps==3){ if(s->sj_up){ int st=__atomic_load_n(&s->sj_up->state,__ATOMIC_ACQUIRE);   /* drawn with the pre-built stand-in: swap in the real one once built */
       if(st){ struct WJob* j=s->sj_up; s->sj_up=NULL; if(st==1 && j->prog){ s->sp=j->prog; s->lu_ok=0; sh_uloc(s); pack_add_sh(j->key,s); } free(j); } }
     return 1; }
   if(s->sps==1){ int st=__atomic_load_n(&s->sj->state,__ATOMIC_ACQUIRE); if(!st) return 0;
@@ -1488,6 +1719,29 @@ static int sh_sep_ready(Sh* s){
       static int nd; if(nd<16 && s->src){ nd++; plat_mkdir("captures"); plat_mkdir("captures/failed"); char fp[200];
         snprintf(fp,sizeof fp,"captures/failed/%016llx_%s.glsl",(unsigned long long)s->hash,s->stage==ST_VS?"vs":"fs"); FILE* f=fopen(fp,"w"); if(f){ fputs(s->src,f); fclose(f); } } }
     free(j); sh_uloc(s); return 1; }
+  if(s->sps==4){ /* the driver is compiling it (GL_KHR_parallel_shader_compile): drawn once it is done */
+    int fl=__atomic_load_n(&s->pflag,__ATOMIC_ACQUIRE);
+    if(!fl && (g_must_wait || s->pidx<0)){ GLint done=0; glGetProgramiv(s->pp,0x91B1 /* GL_COMPLETION_STATUS_KHR */,&done);   /* must have it now, or not in the list */
+      if(done){ GLint ok=0; glGetProgramiv(s->pp,GL_LINK_STATUS,&ok); fl= ok? 1 : 2; } }
+    if(!fl && g_must_wait){ /* still in the driver's queue but needed now: drop it and compile it directly (below) */
+      if(s->pidx>=0) pc_drop(s); glDeleteProgram(s->pp); s->pp=0; s->sps=0; return sh_sep_ready(s); }
+    if(!fl) return 0;
+    if(s->pidx>=0) pc_drop(s);
+    GLuint p=s->pp; s->pp=0;
+    if(fl!=1){ char e[2048]; e[0]=0; glGetProgramInfoLog(p,sizeof e,NULL,e); WARN("shader %016llx (stage %d) failed to compile: %s\n",(unsigned long long)s->hash,s->stage,e); glDeleteProgram(p); s->sp=0; s->sps=3;
+      static int nd; if(nd<16 && s->src){ nd++; plat_mkdir("captures"); plat_mkdir("captures/failed"); char fp[200];
+        snprintf(fp,sizeof fp,"captures/failed/%016llx_%s.glsl",(unsigned long long)s->hash,s->stage==ST_VS?"vs":"fs"); FILE* f=fopen(fp,"w"); if(f){ fputs(s->src,f); fclose(f); } }
+      return 1; }
+    binary_save(p,s->pkey,1); s->sp=p; s->sps=2; sh_uloc(s); pack_add_sh(s->pkey,s);
+    { u64 dt=plat_ns()-s->pt0; __atomic_add_fetch(&g_cmp_ns,dt,__ATOMIC_RELAXED); __atomic_add_fetch(&g_cmp_n,1,__ATOMIC_RELAXED); g_par_built++; if(dt>g_par_max) g_par_max=dt;
+      /* slow driver builds (one took 24 s in the desert, its draws skipped all that time): which shader, how big, and its
+         GLSL in captures/slow_shaders/ to see what makes the driver work so hard */
+      if(dt>1000000000ull){ static int ns_; size_t len= s->src? strlen(s->src) : 0;
+        LOG("shaders: %s %016llx took the driver %.1f s to build (%zu bytes of GLSL)\n",s->stage==ST_VS?"VS":s->stage==ST_GS?"GS":"FS",(unsigned long long)s->hash,dt/1e9,len);
+        if(ns_<32 && s->src){ ns_++; plat_mkdir("captures"); plat_mkdir("captures/slow_shaders"); char fp[200];
+          snprintf(fp,sizeof fp,"captures/slow_shaders/%016llx_%s.glsl",(unsigned long long)s->hash,s->stage==ST_VS?"vs":"fs");
+          FILE* f=fopen(fp,"w"); if(f){ fputs(s->src,f); fclose(f); } } } }
+    return 1; }
   s->sps=3; if(s->failed || !s->src) return 1;
   u64 key=sh_key(s); pcache_init();
   static int tsi=-1; if(tsi<0) tsi=getenv("SWR_TEST_STANDIN")!=NULL;   /* test only: every pre-built shader goes the stand-in way */
@@ -1512,7 +1766,22 @@ static int sh_sep_ready(Sh* s){
           static int said; if(said<4){ said++; LOG("shaders: %016llx (indirect branch) drawn with the pre-built version while its own compiles\n",(unsigned long long)s->hash); } return 1; }
         free(u); warm_stage_put(fk,fp,ful); } } }
   struct WJob* j=calloc(1,sizeof *j); j->vs=s->src; j->key=key; j->keep=1; j->sep=1; j->stype= s->stage==ST_VS? GL_VERTEX_SHADER : s->stage==ST_GS? GL_GEOMETRY_SHADER : GL_FRAGMENT_SHADER;
-  if(g_worker==1 && !g_sync_draws && wr_push(&wq_hi,j)){ s->sj=j; s->sps=1; return 0; }
+  if(g_par>0 && !g_sync_draws && !g_must_wait){ /* at most g_cpf new ones a frame: NVIDIA parses each on the GL thread
+       (glCompileShader 20-170 ms), and a burst of dozens at once was a 1-1.5 s freeze; the rest wait a frame or two.
+       SWR_COMPILES_PER_FRAME=n, 0 = no limit */
+    static int cpf=-1; if(cpf<0){ const char* e=getenv("SWR_COMPILES_PER_FRAME"); cpf= e? atoi(e) : 2; }
+    if(g_cpf_frame!=g_frame){ g_cpf_frame=g_frame; g_cpf_n=0; }
+    if(cpf>0 && g_cpf_n>=(u32)cpf){ free(j); s->sps=0; return 0; }   /* not started yet: sps 0 so the next frame starts it */
+    g_cpf_n++;
+  }
+  if(g_par>0 && !g_sync_draws && !g_must_wait){ /* the driver compiles in parallel: start it and draw once it is done
+       (sps 4 above) instead of waiting here or compiling inline, 100-500 ms each. A draw that must have its shader now
+       (g_must_wait) skips both blocks and compiles inline right here. */
+    GLuint a=glCreateShader(j->stype); const char* s1=s->src; sh_source(a,s1); glCompileShader(a);
+    GLuint p=glCreateProgram(); glAttachShader(p,a); p_glProgramParameteri(p,0x8258,GL_TRUE); if(g_pcache>0) p_glProgramParameteri(p,GL_PROGRAM_BINARY_RETRIEVABLE_HINT,GL_TRUE);
+    glLinkProgram(p); glDeleteShader(a);   /* flagged: freed together with the program */
+    s->pp=p; s->pkey=key; s->pt0=plat_ns(); s->sps=4; s->pflag=0; s->pidx=-1; if(g_pc_n<1024){ g_pc[g_pc_n++]=s; s->pidx=1; }   /* pidx -1: list full, asked directly */
+    free(j); return 0; }
   /* no compile thread, do it inline */
   u64 inline_start=plat_ns();
   GLuint a=glCreateShader(j->stype); const char* s1=s->src; sh_source(a,s1); glCompileShader(a);
@@ -1601,6 +1870,10 @@ static Tex* rt_texture(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, int depth){
    or slice by slice (base layer @0x208). backed by a 3D/array texture that 3D/array TICs at the same
    address then use directly (32^3 LUTs) */
 static u64 st_rt_vol, st_waited; int g_draw_layered;
+static int g_lf_light, g_lf_run, g_lf_reveal; static u64 g_lf_wait_ns;   /* load-screen detector (frame_stats) */
+static u64 st_lf_waits, st_lf_wait_ns;   /* draws that waited for shaders on light frames, and how long */
+static u64 st_dw_waits, st_dw_ns;   /* draws in play that waited for their shaders instead of being skipped */
+static int getenv_cached_nolw(void){ static int v=-1; if(v<0) v=getenv("SWR_LOAD_WAIT")==NULL; return v; }
 
 static Tex* rt_vol(Tex* t, u32 dep, int is3d){
   GLenum tg= is3d? GL_TEXTURE_3D : GL_TEXTURE_2D_ARRAY; Tex* v=t->vol; u32 sw=SC(t->w), sh=SC(t->h);
@@ -1882,6 +2155,40 @@ void gpu_gl_rt_reload(u64 gva){
   glBindTexture(GL_TEXTURE_2D,tmp? tmp : t->id); glPixelStorei(GL_UNPACK_ALIGNMENT,1); glPixelStorei(GL_UNPACK_ROW_LENGTH,0); glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,lin);
   if(tmp){ rt_scaled_put(t,tmp); glDeleteTextures(1,&tmp); }
   free(lin); t->hash=rt_sig(gva); t->wgen++; trace_note("  (memory -> rt %llx)\n",(unsigned long long)gva); }
+/* build 18 stopgap, authorized by RiRi 2026-12-13 ("if you cant properly kill the effect just force it back to
+   half brightness immediately"): the scan-complete/save-prompt white veil is the frozen-scene snapshot composited
+   too bright. The snapshot is a whole full-res RT->RT copy made at scan/save time (the veiled frame's composite
+   samples it at draw #2 and outputs mean 209 from input mean 105; a normal frame contains no such copy at all:
+   its trace has zero whole RT copies, and the veiled frame's only per-frame blits are partial-region UI copies).
+   The exact color-space contract that breaks it is not pinned yet (double-sRGB-encode is the leading hypothesis,
+   105->209 matches it arithmetically, but the freeze RT's storage format vs the composite's sample decode is
+   unproven), so this halves the snapshot's stored bytes ONCE, at the copy, in storage space: monotonic in every
+   color space downstream, so the composite lands near half brightness instead of white. Whole-copy gate keeps the
+   UI's partial region copies and any DRS resample out; logged and capped so the next trigger audits what it hit.
+   SWR_VEIL_DIM=0 disables, =<factor 0..1> overrides. */
+static void state_dirty(void);
+static int veil_stopgap(Tex* st, Tex* dt, int dx, int dy, int dw, int dh, double sx, double sy, double sdx, double sdy){
+  static float fac=-1; static int said;
+  if(fac<0){ const char* e=getenv("SWR_VEIL_DIM"); fac= e? (float)atof(e) : 0.5f; }
+  if(fac<=0.f || fac>=1.f) return 0;
+  if(dx||dy||dw!=(int)st->w||dh!=(int)st->h||sx||sy||sdx<st->w||sdy<st->h) return 0;   /* whole copy only */
+  if(st->f.depth||dt->f.depth||st->target!=GL_TEXTURE_2D||dt->target!=GL_TEXTURE_2D) return 0;
+  if(st->w<1200||st->h<600||dt->w<1200||dt->h<600) return 0;
+  u32 sw=SC(st->w), sh=SC(st->h);
+  u8* px=malloc((size_t)sw*sh*4); if(!px) return 0;
+  glBindFramebuffer(GL_READ_FRAMEBUFFER,g_rfbo);
+  glFramebufferTexture2D(GL_READ_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,dt->id,0);
+  glReadBuffer(GL_COLOR_ATTACHMENT0); glPixelStorei(GL_PACK_ALIGNMENT,1);
+  glReadPixels(0,0,(GLint)sw,(GLint)sh,GL_RGBA,GL_UNSIGNED_BYTE,px);
+  u32 rerr=glGetError();
+  for(u64 k=0;k<(u64)sw*sh*4;k++) px[k]=(u8)((float)px[k]*fac+0.5f);
+  glBindTexture(GL_TEXTURE_2D,dt->id); glPixelStorei(GL_UNPACK_ALIGNMENT,1);
+  glTexSubImage2D(GL_TEXTURE_2D,0,0,0,(GLint)sw,(GLint)sh,GL_RGBA,GL_UNSIGNED_BYTE,px);
+  glBindFramebuffer(GL_FRAMEBUFFER,g_fbo); state_dirty(); mb_reset();
+  if(!rerr && said<4){ said++; LOG("gpu: veil stopgap: dimmed a whole full-res RT copy into %llx at frame %u by x%g (SWR_VEIL_DIM: 0 disables)\n",(unsigned long long)dt->gva,g_frame,(double)fac); }
+  free(px);
+  return 0; }
+
 /* 2D blit from an RT, done on the GPU */
 static void state_dirty(void);
 
@@ -1904,6 +2211,7 @@ int r3d_blit_gl(Surf2Dg* s, Surf2Dg* d, int dx, int dy, int dw, int dh, double s
   glDisable(GL_SCISSOR_TEST); glDisable(GL_FRAMEBUFFER_SRGB); glColorMaski(0,1,1,1,1);
   float S=g_scale; int scaled= sdx!=1.0 || sdy!=1.0 || S!=1.0f;
   glBlitFramebuffer((GLint)(sx*S),(GLint)(sy*S),(GLint)((sx+sdx*dw)*S),(GLint)((sy+sdy*dh)*S),(GLint)(dx*S),(GLint)(dy*S),(GLint)((dx+dw)*S),(GLint)((dy+dh)*S),GL_COLOR_BUFFER_BIT,(scaled && !st->f.is_int)? GL_LINEAR : GL_NEAREST);
+  veil_stopgap(st,dt,dx,dy,dw,dh,sx,sy,sdx,sdy);
   glBindFramebuffer(GL_FRAMEBUFFER,g_fbo); dt->last_used=g_frame; dt->wgen++; dt->wtick=++g_wtick;
   return 1; }
 
@@ -2659,6 +2967,12 @@ static int downsample_read(const Tex* t, const ShTex* st){
      profile). Glow is soft by nature, so the averaged copy loses nothing */
   return t->w<=480 && t->h<=270; }
 
+/* build 10: dump a guest CB's floats with NaN marked, for the cube-bind probe */
+static void cb_dump_log(const char* tag, int frame, u64 gva, const float* v, int n){
+  char b[640]; int o=snprintf(b,sizeof b,"gpu: cube-bind %s frame %u cube %llx:",tag,frame,(unsigned long long)gva);
+  for(int i=0;i<n && o<(int)sizeof b-12;i++){ float f=v[i]; o+=snprintf(b+o,sizeof b-o, f!=f? " nan" : " %.4g", f); }
+  LOG("%s\n",b); }
+
 static void bind_textures(GpuChannel* ch, int stage, Sh* s){
   u32* r=ch->r3d; u32 tcb=r[0x982];
   u64 tic_base=((u64)r[0x55D]<<32)|r[0x55E], tsc_base=((u64)r[0x557]<<32)|r[0x558];
@@ -2670,6 +2984,39 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s){
     u32 tic_id=handle&0xFFFFF, tsc_id=(handle>>20)&0xFFF;
     u32 tic[8], tsc[8]; gmem_read(tic_base+tic_id*32ull,tic,32); gmem_read(tsc_base+tsc_id*32ull,tsc,32);
     u64 q0=plat_ns(); Tex* t=tex_from_tic(tic); u64 q1=plat_ns(); st_tb_lookup+=q1-q0;
+    /* build 10: the atmosphere effect is the game's cubemap user: when the pixel stage binds one, dump the CB slots
+       its shader reads (cb4 fog color/offset/scale, cb3.d[19..21] atmosphere direction params, cb1.d[0]) once per
+       frame: the veil's degenerate-input branch (zero direction -> 1/0 -> NaN cube fetch, wrong fog offsets) is
+       answered or excluded at the exact draws that paint it. Cap 20 frames. */
+    if(stage==4 && t && (t->target==GL_TEXTURE_CUBE_MAP || (t->view && t->view_target==GL_TEXTURE_CUBE_MAP))){
+      static int cbd_fr=-1, cbd_n;
+      if(cbd_fr!=g_frame && (cbd_fr<0 || (int)(g_frame-cbd_fr)>=20) && cbd_n<240){ cbd_fr=g_frame; cbd_n++;   /* build 12: spread the probe over the session (build 11 spent all 20 frames on the area-load moment, so the scan/save draws that paint the veil were never sampled) */
+        static float v4[24], v3[12], v1[4];
+        memset(v4,0,sizeof v4); memset(v3,0,sizeof v3); memset(v1,0,sizeof v1);
+        u64 a4=g_cb.cb[4][4], a3=g_cb.cb[4][3], a1=g_cb.cb[4][1];
+        u32 s4=g_cb.cbsize[4][4], s3=g_cb.cbsize[4][3], s1=g_cb.cbsize[4][1];
+        if(a4 && s4>=sizeof v4) gmem_read(a4,v4,sizeof v4);   /* build 11: size-guarded. Build 10 read cb4/cb1 unguarded: a CB smaller than the dump ran past its end into pool memory, and the garbage tail slots of the Dec 10 session (denormals, 1436, 5.369e+08) were probably this overread, not game values */
+        if(a3 && s3>=352) gmem_read(a3+304,v3,sizeof v3);
+        if(a1 && s1>=sizeof v1) gmem_read(a1,v1,sizeof v1);
+        cb_dump_log("cb4.d0-5 fog/color/scale",g_frame,t->gva,v4,24);
+        cb_dump_log("cb3.d19-21 atmo-dir",g_frame,t->gva,v3,12);
+        cb_dump_log("cb1.d0",g_frame,t->gva,v1,4);
+        /* build 11: identify the bound cube and its sampler at the same instants. The atmosphere cube never appears in the
+           decode/ppm family lines (every one of them says 2d), so the veil's texture is either a memory cube (stale-
+           candidate: hash it at this very draw and compare with what was last uploaded) or RT-assembled (then: how many
+           mips are real vs port-generated box-filter tails), and the TSC says which LOD the shader really samples: a
+           clamp reaching past the real mips means the generated tail is what paints the veil. The Dec 2 session logged
+           exactly one such cube: "cubemap 128x128 (6 layers, 8 mips) assembled from its render targets (627a50000)". */
+        LOG("gpu: cube-bind ident frame %u cube %llx: %ux%u %s levels %u fmt %05x ifmt %x astc %u comp %u dec %u is_rt %d refreshes %u cbsizes %u/%u/%u\n",
+            g_frame,(unsigned long long)t->gva,t->w,t->h,
+            t->target==GL_TEXTURE_CUBE_MAP? "cube" : t->target==GL_TEXTURE_2D? "2d" : t->target==GL_TEXTURE_2D_ARRAY? "array" : t->target==GL_TEXTURE_3D? "3d" : t->target==GL_TEXTURE_CUBE_MAP_ARRAY? "cubearray" : "other",
+            t->levels,t->fkey,t->f.ifmt,t->f.astc,t->f.compressed,t->f.dec,t->is_rt,t->dyn_refreshes,s4,s3,s1);
+        if(!t->is_rt && t->size>0 && t->size<=(8u<<20)){ u64 hh=mem_hash(t->gva,t->size);
+          LOG("gpu: cube-bind memcheck frame %u cube %llx: memory %s the last upload (hash %llx vs %llx)\n",g_frame,(unsigned long long)t->gva, hh==t->hash? "matches":"CHANGED (the cube was stale at this draw)",(unsigned long long)hh,(unsigned long long)t->hash); }
+        if(t->is_rt) LOG("gpu: cube-bind mips frame %u cube %llx: %u of %u levels hold copied content, the rest are port-generated\n",g_frame,(unsigned long long)t->gva,t->stable,t->levels);
+        LOG("gpu: cube-bind tsc frame %u cube %llx unit %d: lod clamp %.2f..%.2f mag %d min %d mip %d wrap s%d t%d r%d\n",
+            g_frame,(unsigned long long)t->gva,i,(float)(tsc[2]&0xFFF)/256.f,(float)((tsc[2]>>12)&0xFFF)/256.f,tsc[1]&3,(tsc[1]>>4)&3,(tsc[1]>>6)&3,tsc[0]&7,(tsc[0]>>3)&7,(tsc[0]>>6)&7); } }
+
     int unit=(stage==0? 0 : stage==4? 1 : 2)*(g_gles? 16 : 32)+i; if(!mb) glActiveTexture(GL_TEXTURE0+unit);
     /* the shader's sampler type wins */
     GLenum want= st->type==2? GL_TEXTURE_3D : st->type==3? (st->array? GL_TEXTURE_CUBE_MAP_ARRAY : GL_TEXTURE_CUBE_MAP) : st->array? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D;
@@ -2738,7 +3085,12 @@ static void bind_textures(GpuChannel* ch, int stage, Sh* s){
         if(hh!=t->hash){ t->hash=hh; tex_upload(t); t->stable=0; t->frame_checked=g_frame; static int said; if(said<4){ said++; LOG("gpu: texture %ux%u at %llx: more mip levels resident (TIC), reloaded\n",t->w,t->h,(unsigned long long)t->gva); } } }
       t->rmin_seen=rm; }
     { static int off=-1; if(off<0) off=getenv("SWR_NO_TIC_MINMIP")!=NULL; u32 rmin=tic[7]&0xF;
-      if(!off && t && rmin && !t->is_rt && rmin<t->levels){ int b= t->apend? t->abase : 0; if((int)rmin>b){ u32 want=(u32)((int)rmin-b)<<8; if((tsc[2]&0xFFF)<want) tsc[2]=(tsc[2]&~0xFFFu)|want; } } }
+      if(!off && t && rmin && !t->is_rt && rmin<t->levels){ int b= t->apend? t->abase : 0; if((int)rmin>b){ u32 want=(u32)((int)rmin-b)<<8; if((tsc[2]&0xFFF)<want) tsc[2]=(tsc[2]&~0xFFFu)|want; } }
+      /* A chain drawn a level at a time reads only the level above: the TIC's resident range says which (Prime 4's 1024x512
+         bloom/exposure pyramid: 0-0, 1-1, 2-2...). Without this the size of the target picked the level being drawn, whose
+         own copy from the last frame was black, so the whole chain stayed black and glass refraction read black from it */
+      if(!off && t && t->is_rt && t->levels>1){ u32 rmax=(tic[7]>>4)&0xF; if(rmin>=t->levels) rmin=t->levels-1; if(rmax>=t->levels) rmax=t->levels-1; if(rmax<rmin) rmax=rmin;
+        u32 lo=rmin<<8, hi=rmax<<8; if((tsc[2]&0xFFF)<lo) tsc[2]=(tsc[2]&~0xFFFu)|lo; if(((tsc[2]>>12)&0xFFF)>hi) tsc[2]=(tsc[2]&~0xFFF000u)|(hi<<12); } }
     u64 q2=plat_ns(); st_tb_rest+=q2-q1; if(mb) sids[i]=sampler_get(tsc); else glBindSampler(unit,sampler_get(tsc)); st_tb_samp+=plat_ns()-q2;
     /* TIC swizzle */
     if(t && (t->target==want || (t->view && t->view_target==want))){ static const GLint sw[8]={GL_ZERO,GL_ZERO,GL_RED,GL_GREEN,GL_BLUE,GL_ALPHA,GL_ONE,GL_ONE};
@@ -3039,9 +3391,32 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
   int must_wait=0;
   { u32 ctl=r[0x487]; if((ctl&15)>=1){ u32* q=&r[0x200+((ctl>>4)&7)*0x10];
       if(q[0]|q[1]){ if(((q[5]>>16)&1) || (q[6]&0xFFFF)>1 || (q[2] && q[3] && q[2]<=64 && q[3]<=64)) must_wait=1; } } }
-  if(must_wait && g_sep>0){ u64 t0=plat_ns(); while((!sh_sep_ready(vs) || !sh_sep_ready(fs)) && plat_ns()-t0<3000000000ull) plat_sleep_ns(500000); st_waited++; }
+  /* on a loading screen or fade (and the first frame after it) a draw waits for its shaders instead of being skipped,
+     within the frame's budget: the area appears whole instead of with missing pieces. During play nothing changes.
+     Ported from the sibling's async shader subsystem (load waits + frame hold); the g_must_wait drop-and-compile
+     wrapper arrives with the driver-parallel compile port (phase 2). */
+  extern volatile unsigned long long g_video_last_ns;
+  if(!must_wait && g_sep>0 && g_lf_light && !getenv_cached_nolw() && plat_ns()-g_video_last_ns>2000000000ull &&((vs->sps!=2 && vs->sps!=3) || (fs->sps!=2 && fs->sps!=3))){
+    u64 budget= g_lf_reveal? 1000000000ull : 250000000ull;
+    if(g_lf_wait_ns<budget){ u64 t0=plat_ns(); g_must_wait=1;   /* no frame presents during the spin, so pc_step cannot run: sps 4 shaders check completion directly while waited for */
+      while((!sh_sep_ready(vs) || !sh_sep_ready(fs)) && plat_ns()-t0<budget-g_lf_wait_ns) plat_sleep_ns(500000);
+      g_must_wait=0; u64 dt=plat_ns()-t0; g_lf_wait_ns+=dt; st_lf_waits++; st_lf_wait_ns+=dt; } }
+  { /* While playing too: a draw whose shader is still building waits for it, up to SWR_DRAW_WAIT_MS per frame, instead
+       of being skipped. Skipped, an object's depth pass drew but its material pass didn't, and lighting made it a flat
+       cream shape, and the skipped draws left the previous frame's pixels on screen, piling up as ghost images.
+       SWR_DRAW_WAIT_MS=0 (default): skip as before; the frame hold in present_addr covers the visual side */
+    static int budget_ms=-1; if(budget_ms<0){ const char* e=getenv("SWR_DRAW_WAIT_MS"); budget_ms= e? atoi(e) : 0; }
+    static u64 dw_ns; static u32 dw_frame;
+    if(!must_wait && g_sep>0 && budget_ms>0 && ((vs->sps!=2 && vs->sps!=3) || (fs->sps!=2 && fs->sps!=3))){
+      if(dw_frame!=g_frame){ dw_frame=g_frame; dw_ns=0; }
+      u64 budget=(u64)budget_ms*1000000ull;
+      if(dw_ns<budget){ u64 t0=plat_ns(); g_must_wait=1;
+        while((!sh_sep_ready(vs) || !sh_sep_ready(fs)) && plat_ns()-t0<budget-dw_ns) plat_sleep_ns(500000);
+        g_must_wait=0; u64 dt=plat_ns()-t0; dw_ns+=dt; st_dw_waits++; st_dw_ns+=dt; } } }
+  if(must_wait && g_sep>0){ u64 t0=plat_ns(); g_must_wait=1; while((!sh_sep_ready(vs) || !sh_sep_ready(fs)) && plat_ns()-t0<3000000000ull) plat_sleep_ns(500000); g_must_wait=0; st_waited++;
+    { u64 dt=plat_ns()-t0; static int said; if(dt>100000000ull && said<200){ said++; LOG("shaders: a draw that must have its shaders waited %.0f ms (vs %016llx fs %016llx)\n",dt/1e6,(unsigned long long)vs->hash,(unsigned long long)fs->hash); } } }
   if(g_sep>0){ int rv, rf; TM(TM_SHREADY,(rv=sh_sep_ready(vs), rf=sh_sep_ready(fs)));
-    if(gs && must_wait){ u64 t0=plat_ns(); while(!sh_sep_ready(gs) && plat_ns()-t0<3000000000ull) plat_sleep_ns(500000); }
+    if(gs && must_wait){ u64 t0=plat_ns(); g_must_wait=1; while(!sh_sep_ready(gs) && plat_ns()-t0<3000000000ull) plat_sleep_ns(500000); g_must_wait=0; }
     if(gs && !sh_sep_ready(gs)){ st_compiling++; trace_note("DRAW SKIPPED: compiling\n"); return; }
     if(gs && !gs->sp) gs=NULL;   /* failed to compile: draw without it, as before */
     if(!rv || !rf){ st_compiling++; trace_note("DRAW SKIPPED: compiling\n"); return; }
@@ -3170,6 +3545,51 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
     for(int k=0;k<ia_n;k++) if(!((ia_done>>k)&1)){ if(!ia_dummy){ static const u32 z[16]; glGenBuffers(1,&ia_dummy); glBindBuffer(GL_SHADER_STORAGE_BUFFER,ia_dummy); glBufferData(GL_SHADER_STORAGE_BUFFER,sizeof z,z,GL_STATIC_DRAW); }
       ia_p[k*4]=ia_p[k*4+1]=ia_p[k*4+2]=0; ia_p[k*4+3]=1; glBindBufferBase(GL_SHADER_STORAGE_BUFFER,(GLuint)(g_ia_bind+k),ia_dummy); }
     if(vs->ia_sp!=vpp || vs->ia_n!=ia_n || memcmp(vs->ia_last,ia_p,(size_t)ia_n*16)){ memcpy(vs->ia_last,ia_p,(size_t)ia_n*16); vs->ia_n=ia_n; vs->ia_sp=vpp; glq_prog_uniform_iap(vpp,ia_n,ia_p); } }
+  /* build 19: the veil stopgap moved to the consumption side. Build 18's copy-time gate never fired: the frozen
+     snapshot is not filled by a whole-copy blit through r3d_blit_gl (a full session of veiled frames logged zero
+     stopgap lines, and the veiled frame's trace shows the composite sampling the freeze RT with no whole copy
+     anywhere in the frame - the fill rides a path neither the trace nor the blit gate can see). The composite
+     draw itself has a signature the bloom downsamples that share its shader cannot fake: full-res color target,
+     blend SRC_ALPHA/ONE_MINUS_SRC_ALPHA, and slot 0 resolving to an RT of exactly the target's dimensions. The
+     shader source (captures/traces/sh_0ac4985fbc19f264_fs.glsl) is a bare gain stage and its gains are 1 on the
+     veil frame, so the lift is the freeze RT's encoded bytes being sampled as linear and re-encoded on write;
+     this halves src inside the blend equation instead: dst = src*fac + dst*(1-srcA), landing the veiled frame
+     near half brightness in display bytes while alpha and every other draw stay untouched. SWR_VEIL_DIM=0
+     disables, =<factor> overrides. Restored right after the draw so the next draw sees the game's own state. */
+  static int g_vsrgb, g_vdim_pend;
+  {
+    static int vdim=-1, vsaid;   /* build 19.2: vf was a per-call local, so every call after
+       the first multiplied src by uninitialized stack (the log caught x3.08e-41, a denormal) - black frames plus
+       flicker. Static now, initialized once. Also: the gate now requires the exact composite shader hash (a menu/
+       overlay pass was matching the old signature during normal play at 16s) and a leaked override from an early-
+       return draw path is restored at hook entry instead of poisoning every later draw. */
+    if(vdim<0){ const char* e=getenv("SWR_VEIL_FIX"); vdim= (e && atof(e)==0.f)? 0 : 1; }
+    if(g_vdim_pend){ g_vdim_pend=0; if(g_vsrgb) glEnable(GL_FRAMEBUFFER_SRGB); }
+    Tex* vt=g_rt[0];
+    if(vdim && vt && !vt->f.depth && vt->target==GL_TEXTURE_2D && vt->w>=1200 && vt->h>=600 && fs && fs->hash==0x0ac4985fbc19f264ull && fs->si.ntex>0 && (r[0x4D8]&1)){
+      u32 bsrc, bdst, bsrca, bdsta;
+      if(r[0x4B9]){ const u32* b=&r[0x780]; bsrc=b[2]; bdst=b[3]; bsrca=b[5]? b[5] : b[2]; bdsta=b[6]? b[6] : b[3]; }
+      else { bsrc=r[0x4D1]; bdst=r[0x4D2]; bsrca=r[0x4D4]; bdsta=r[0x4D6]; }
+      if(blend_factor(bsrc)==GL_SRC_ALPHA && blend_factor(bdst)==GL_ONE_MINUS_SRC_ALPHA){
+        u32 tcb=r[0x982]; u64 tic_base=((u64)r[0x55D]<<32)|r[0x55E];
+        u32 handle=sh_tex_handle(4,tcb,&fs->si.tex[0]);
+        u32 tic[8]; gmem_read(tic_base+(handle&0xFFFFF)*32ull,tic,32);
+        Tex* s0=tex_from_tic(tic);
+        if(s0 && s0->is_rt && !s0->f.depth && s0->target==GL_TEXTURE_2D && s0->w==vt->w && s0->h==vt->h){
+          /* build 20: the exact fix replaces the blend multiplication. The chain is now measured, not hypothesized:
+             the frozen RT's stored bytes ARE the correct display-referred image (its tex dump is a clean correctly-
+             exposed frame of the scene, mean 151-168), the veiled frame is that image sRGB-ENCODED one more time on
+             write (encode(0.595..0.662) = 204..209, the measured full-veil mean), the blend-halved stopgap showed
+             0.5*B (76..84, the dimmed screenshot) and a control frame measures 156, i.e. B itself. E(B) vs B is a
+             per-pixel curve, so no constant factor can undo it; the one wrong step is the write-time encode, and it
+             belongs to this draw alone. Skip it here and the composite stores B: veil gone, per-pixel exact, no
+             factor, no alpha touched. SWR_VEIL_FIX=0 disables. */
+          g_vsrgb=glIsEnabled(GL_FRAMEBUFFER_SRGB)? 1 : 0;
+          if(g_vsrgb) glDisable(GL_FRAMEBUFFER_SRGB);
+          g_vdim_pend=1;
+          if(vsaid<4){ vsaid++; LOG("gpu: veil fix: sRGB write off for the frozen composite into %llx at frame %u (SWR_VEIL_FIX=0 disables)\n",(unsigned long long)vt->gva,g_frame); }
+        } } }
+  }
   g_tm[TM_BUF]+=plat_ns()-tb0_; tb0_=plat_ns();
   GLenum mode=topo(topology);
   if(topology==7 || topology==8 || topology==9){ mode=GL_TRIANGLE_FAN; if(topology==7) mode=GL_TRIANGLES; if(topology==8) mode=GL_TRIANGLE_STRIP; }   /* quad strip = tri strip */
@@ -3200,6 +3620,8 @@ void r3d_draw_gl(GpuChannel* ch, int indexed, u32 topology, u32 first, u32 count
       if(cap) dlg_capture_end(); }
   }
   g_tm[TM_DRAW]+=plat_ns()-tb0_;
+  if(g_vdim_pend){ g_vdim_pend=0;   /* re-enable the write-time encode for every other draw */
+    if(g_vsrgb) glEnable(GL_FRAMEBUFFER_SRGB); }
   tr_draw(ch,vs,fs,code+r[0x801+1*0x10],(r[0x800+5*0x10]&1)? code+r[0x801+5*0x10] : 0,indexed,topology,count,instances);
 }
 
@@ -3731,6 +4153,16 @@ static int present_addr(u64 cpu_addr, int w, int h){
   Tex* best=NULL;
   for(int k=0;k<TEXH;k++) for(Tex* t=texh[k];t;t=t->next) if(t->is_rt && gmmu_translate(t->gva)==cpu_addr){ if(!best || (t->w==(u32)w && t->h==(u32)h) || t->last_used>best->last_used) best=t; }
   trace_note("PRESENT %llx %dx%d -> %s %llx\n",(unsigned long long)cpu_addr,w,h,best?"rt":"(none, CPU)",(unsigned long long)(best?best->gva:0));
+  { /* A frame that had draws skipped because their shaders were still building is not shown: the last whole picture
+       stays up (at most 30 frames in a row) while the game runs on. Shown, it had objects drawn without their material
+       (flat cream shapes) and old pixels where draws were missing (ghost images piling up). The game keeps its
+       pace, so the picture and the sound stay together. SWR_NO_FRAME_HOLD=1: show them as before */
+    static int on=-1; static u64 mark; static int held; static u64 st_held, st_shown; if(on<0) on=!getenv("SWR_NO_FRAME_HOLD");
+    u64 sk=st_compiling-mark; mark=st_compiling;
+    if(on && best && sk && held<30 && g_last_present_tex){ held++; st_held++;
+      static u64 lt; u64 now=plat_ns(); if(now-lt>10000000000ull){ lt=now; LOG("shaders: %llu frames with draws still building were held back (the last whole picture stayed up)\n",(unsigned long long)st_held); }
+      best->last_used=g_frame; return 1; }
+    held=0; st_shown++; }
   if(best){ best->last_used=g_frame; g_blit_rt=1; blit_to_screen(best->id,1,(int)best->w,(int)best->h); g_blit_rt=0; g_last_is_rt=1; st_pres_rt++; return 1; }
   st_pres_cpu++;
   static int said; if(said<3){ said++;
@@ -4200,6 +4632,15 @@ static void res_dyn_step(void){
 /* end of frame: was it slow, and where did the time go */
 static u64 g_idle_ns;   /* GPU thread waiting for the game's next piece of work */
 static void frame_stats(void){
+  { /* load-screen detector: gameplay draws 200-700 times a frame; loading screens, fades and the intro's video a handful.
+       Measured at the end of a frame, so it applies to the next one: after two light frames the next frame may wait for
+       its shaders (nobody sees a hitch on a loading screen), including the first full frame when the area appears, so it
+       appears whole. Budget per frame: 1 s after a real load (30+ light frames), 0.25 s after a short fade */
+    static u64 ld; u64 nd=g_draws-ld; ld=g_draws; int light= nd<40;
+    g_lf_run= light? g_lf_run+1 : 0; g_lf_light= g_lf_run>=2;
+    g_lf_reveal= g_lf_run>=30;
+    g_lf_wait_ns=0;
+    static int was; if(g_lf_light!=was){ was=g_lf_light; static int said; if(said<40 && (g_mp_on>0 || !getenv_cached_nolw())){ said++; LOG("shaders: %s (%llu draws last frame)\n",g_lf_light? "light frames (loading or fade): new shaders are built now" : "full frames again: shaders only as needed",(unsigned long long)nd); } } }
   extern volatile unsigned long long g_glq_wait_ns, g_glq_waits; extern unsigned long long g_glq_wait_max; extern const char* g_glq_wait_what; static u64 l_gw, l_gn, l_idle, l_shh, l_sht, l_shr, l_sx, l_sgw;
   u64 now=plat_ns(); if(!g_fr_t0){ g_fr_t0=now; memset(g_tm,0,sizeof g_tm); g_fr_shnew=st_sh_new; l_gw=g_glq_wait_ns; l_gn=g_glq_waits; l_idle=g_idle_ns; return; }
   u64 dt=now-g_fr_t0; g_fr_t0=now; if(dt>g_fr_max) g_fr_max=dt;
@@ -4237,11 +4678,13 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
     g_par=0; int vl=0; GLint n=0; glGetIntegerv(GL_NUM_EXTENSIONS,&n); typedef const GLubyte* (APIENTRY*GSI2)(GLenum,GLuint); GSI2 gsi=(GSI2)backend_gl_proc("glGetStringi");
     for(GLint k=0;k<n && gsi;k++){ const char* e=(const char*)gsi(GL_EXTENSIONS,(GLuint)k); if(!e) continue;
       if(!strcmp(e,"GL_KHR_parallel_shader_compile")||!strcmp(e,"GL_ARB_parallel_shader_compile")) g_par=1;
+      if(!strcmp(e,"GL_NV_texture_compression_vtc") && !getenv("SWR_NO_VTC")) g_vtc=1;
       if(!g_gles && !strcmp(e,"GL_KHR_texture_compression_astc_ldr") && getenv("SWR_ASTC_DRIVER")) g_has_astc=1;   /* desktop drivers emulate it on the GL thread */
       if(!strcmp(e,"GL_ARB_shader_viewport_layer_array")) vl|=1; if(!strcmp(e,"GL_AMD_vertex_shader_layer")) vl|=2; if(!strcmp(e,"GL_NV_viewport_array2")) vl|=4;
       if(!strcmp(e,"GL_ARB_shader_draw_parameters")) g_has_dp=1; }
     { extern int g_vs_layer_ext; g_vs_layer_ext= g_gles? 0 : (vl&1)? 1 : (vl&2)? 2 : (vl&4)? 3 : 0;
       LOG("gpu: render target layer from the vertex shader: %s\n",g_vs_layer_ext==1? "ARB_shader_viewport_layer_array" : g_vs_layer_ext==2? "AMD_vertex_shader_layer" : g_vs_layer_ext==3? "NV_viewport_array2" : "not available (drawn to layer 0)"); }
+    if(g_vtc) LOG("gpu: GL_NV_texture_compression_vtc: S3TC 3D textures are reordered into its 4x4x4 blocks\n");
     if(!g_gles) LOG("ASTC textures: %s\n",g_has_astc && !getenv("SWR_ASTC_CPU")? "decoded by the GPU (fast, with mipmaps)" : "decoded on the CPU");
     if(getenv("SWR_SYNC_SHADERS")) g_par=0;
     if(g_par){ typedef void (APIENTRY*MSCT)(GLuint); MSCT f=(MSCT)backend_gl_proc("glMaxShaderCompilerThreadsKHR"); if(!f) f=(MSCT)backend_gl_proc("glMaxShaderCompilerThreadsARB"); if(f) f(0xFFFFFFFFu); }
@@ -4354,17 +4797,19 @@ static void gpu_thread(void* arg){ plat_diag_role("GPU-submit"); t_gpu_thread=1;
     if(cs_inflight()){ cs_complete(0); if(cs_inflight() && to_>1000000) to_=1000000; }
     Work w; u64 qw0=plat_ns(); int got=q_pop(&w,to_); g_idle_ns+=plat_ns()-qw0; if(!got){ lsfg_pump(); continue; }
     u64 t_busy0=plat_ns(),work_cpu=work_trace?plat_thread_cpu_ns():0;u32 work_frame=g_frame;
+    { extern volatile u64 g_gpu_work_t0; __atomic_store_n(&g_gpu_work_t0,t_busy0,__ATOMIC_RELEASE); }   /* main.c clock_hold: GPU work in progress */
     switch(w.kind){
       case WK_SUBMIT: g_submit_epoch++; ww_poll(); { extern volatile u64 g_gpu_sub_ns; static u32 fr=~0u; if(fr!=g_frame || !g_gpu_sub_ns){ fr=g_frame; g_gpu_sub_ns=w.sub_ns; } }   /* stamp the whole frame with the time of its first submit */ { extern u64 guest_ns(void); u64 q0=guest_ns(), p0=plat_ns(); gpu_submit_now(w.ent,w.n,w.syncpt); u64 pd=plat_ns()-p0; static int said;
         if(said<60 && (q0-w.sub_ns>30000000ull || pd>30000000ull)){ said++; LOG("gpu: submit on syncpoint %u waited %.1f ms in the queue, took %.1f ms (%u entries)\n",w.syncpt,(q0-w.sub_ns)/1e6,pd/1e6,w.n); } }
         cs_kick_async(); free(w.ent); cs_submit_done(w.syncpt,w.incs); break;
-      case WK_PRESENT_CPU: trace_note("PRESENT CPU image %dx%d\n",w.w,w.h); present_cpu(w.px,w.w,w.h); free(w.px); g_frame++; aj_drain(); gw_sync(); gw_writeback(); oq_poll(); bp_trim(); gpu_evict_step(); frame_stats(); trace_frame(); break;
+      case WK_PRESENT_CPU: trace_note("PRESENT CPU image %dx%d\n",w.w,w.h); present_cpu(w.px,w.w,w.h); free(w.px); g_frame++; pc_step(); aj_drain(); gw_sync(); gw_writeback(); oq_poll(); bp_trim(); gpu_evict_step(); frame_stats(); trace_frame(); break;
       case WK_PRESENT_ADDR: if(!present_addr(w.addr,w.w,w.h)){ extern void vi_convert_cpu(u64 a, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, u32* out);
-          u32* px=malloc((size_t)w.w*w.h*4); vi_convert_cpu(w.addr,w.w,w.h,w.n,(w.fmt>>8)&15,(w.fmt>>12)&15,w.fmt&0xFF,px); present_cpu(px,w.w,w.h); free(px); } g_frame++; dlg_frame(); aj_drain(); gw_sync(); gw_writeback(); oq_poll(); bp_trim(); gpu_evict_step(); frame_stats(); trace_frame(); break;
+          u32* px=malloc((size_t)w.w*w.h*4); vi_convert_cpu(w.addr,w.w,w.h,w.n,(w.fmt>>8)&15,(w.fmt>>12)&15,w.fmt&0xFF,px); present_cpu(px,w.w,w.h); free(px); } g_frame++; pc_step(); dlg_frame(); aj_drain(); gw_sync(); gw_writeback(); oq_poll(); bp_trim(); gpu_evict_step(); frame_stats(); trace_frame(); break;
       case WK_SYNC: pm_lock(&g_ql);__atomic_store_n(w.done,1,__ATOMIC_RELEASE);pc_broadcast(&g_frame_consumed_cv);pm_unlock(&g_ql);break;
       case WK_DUMP: dump_rts(); g_tr_arm=1; break;
       case WK_SHOT: do_screenshot(w.path[0]? w.path : NULL); __atomic_store_n(&g_shot_done,w.n,__ATOMIC_SEQ_CST); break;
     }
+    { extern volatile u64 g_gpu_work_t0; extern void clock_hold_release(void); __atomic_store_n(&g_gpu_work_t0,0,__ATOMIC_RELEASE); clock_hold_release(); }
     u64 finished=plat_ns();g_gpu_busy+=finished-t_busy0;
     if(work_trace){u64 cpu=plat_thread_cpu_ns()-work_cpu;
       fprintf(work_trace,"%d,%u,%llu,%llu,%llu,%.6f,%.6f,%.6f\n",w.kind,work_frame,(unsigned long long)w.queued_ns,(unsigned long long)t_busy0,(unsigned long long)finished,(t_busy0-w.queued_ns)/1e6,(finished-t_busy0)/1e6,cpu/1e6);
